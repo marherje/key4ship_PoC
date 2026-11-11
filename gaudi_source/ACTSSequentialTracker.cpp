@@ -32,6 +32,10 @@
 // are linked into the same module (libSND_reco).
 // ---------------------------------------------------------------------------
 
+// DD4hep
+#include "DD4hep/DD4hepUnits.h"
+#include "DD4hep/Detector.h"
+
 // Gaudi
 #include "Gaudi/Algorithm.h"
 #include "GaudiKernel/MsgStream.h"
@@ -45,6 +49,7 @@
 #include "edm4hep/TrackerHit3DCollection.h"
 #include "edm4hep/TrackCollection.h"
 #include "edm4hep/MutableTrack.h"
+#include "edm4hep/VertexCollection.h"
 
 // ACTS
 #include "Acts/Definitions/Algebra.hpp"
@@ -56,6 +61,8 @@
 #include "Acts/Propagator/Propagator.hpp"
 #include "Acts/Propagator/PropagatorOptions.hpp"
 #include "Acts/Propagator/DirectNavigator.hpp"
+#include "Acts/Propagator/ActorList.hpp"
+#include "Acts/Propagator/MaterialInteractor.hpp"
 #include "Acts/Propagator/VoidNavigator.hpp"
 #include "Acts/Surfaces/BoundaryTolerance.hpp"
 #include "Acts/Propagator/Navigator.hpp"
@@ -213,13 +220,30 @@ struct SeqFixedNavigator {
     Acts::DirectNavigator inner;
     return inner.initialize(state, pos, dir, propDir);
   }
+  // `dir` is the direction of propagation, so the particle's own direction
+  // along the beam is dir.x() signed by the propagation direction.
+  static bool turnedBack(const State& state, const Acts::Vector3& dir) {
+    const double sense = (state.direction == Acts::Direction::Forward()) ? 1.0 : -1.0;
+    return sense * dir.x() < 0.0;
+  }
   Acts::NavigationTarget nextTarget(State& state, const Acts::Vector3& pos,
                                     const Acts::Vector3& dir) const {
+    // A particle that has turned back upstream (a CKF hypothesis ranging out
+    // and curling in the magnetised iron) can reach none of the remaining
+    // planes, all of which cross the beam: end the branch here as a normal
+    // finish, keeping its measurements, rather than circling to the
+    // step-count ceiling -- a failure that loses the whole CKF pass. See
+    // SeqStepper for the KF side of the same thing.
+    if (turnedBack(state, dir)) {
+      state.navigationBreak = true;
+      return Acts::NavigationTarget::None();
+    }
     Acts::DirectNavigator inner;
     return inner.nextTarget(state, pos, dir);
   }
   bool checkTargetValid(const State& state, const Acts::Vector3& pos,
                         const Acts::Vector3& dir) const {
+    if (turnedBack(state, dir)) return false;
     Acts::DirectNavigator inner;
     return inner.checkTargetValid(state, pos, dir);
   }
@@ -250,8 +274,31 @@ struct SeqFixedNavigator {
   bool navigationBreak(const State& s) const { return s.navigationBreak; }
 };
 
-using SeqStepper       = Acts::EigenStepper<>;
-using SeqCKFPropagator = Acts::Propagator<SeqStepper, SeqFixedNavigator>;
+// EigenStepper that gives up on a track that has turned back upstream. Every
+// surface this tracker navigates is a plane across the beam (ACTS x), crossed
+// in beam order, so a particle moving against the beam can never reach the
+// next one. That is what a muon ranging out does: the energy loss is applied
+// on the surfaces, and once it is soft enough to curl inside the magnetised
+// iron it circles there without losing more, until the step-count ceiling --
+// 100000 steps and a PropagatorError either way. GENIE ref_a: ~9000 such
+// propagations per 2000 events (KF refits, CKF branches, back-propagations).
+// For a fit the outcome is the same failure, only without the 100000 steps.
+// The CKF must NOT use it: there a failure loses the whole pass, every branch
+// with it, so the CKF keeps the plain stepper and SeqFixedNavigator ends the
+// curling branch normally instead.
+struct SeqStepper : public Acts::EigenStepper<> {
+  using Acts::EigenStepper<>::EigenStepper;
+  Acts::Result<double> step(State& state, Acts::Direction propDir,
+                            const Acts::IVolumeMaterial* material) const {
+    auto res = Acts::EigenStepper<>::step(state, propDir, material);
+    if (res.ok() && direction(state).x() < 0.0)
+      return Acts::Result<double>::failure(
+          Acts::make_error_code(Acts::PropagatorError::Failure));
+    return res;
+  }
+};
+using SeqCKFStepper    = Acts::EigenStepper<>;
+using SeqCKFPropagator = Acts::Propagator<SeqCKFStepper, SeqFixedNavigator>;
 
 using SeqTrackContainer = Acts::TrackContainer<
     Acts::VectorTrackContainer,
@@ -962,6 +1009,169 @@ private:
       "crossing. This is a SEEDING aid only: it changes no variance and no "
       "fit. 0.0 disables."};
 
+  // ---- Projective strip tracking (SiTarget) --------------------------------
+  // See projectiveCandidates(). Replaces the X x Y seeding + CKF in the 1D
+  // X/Y strip detector by per-projection track following and a pairing of
+  // whole projection tracks; each pair is then a frozen-hit Kalman refit.
+  Gaudi::Property<bool> m_projective{
+      this, "ProjectiveStripTracking", false,
+      "SiTarget: follow each strip projection on its own, pair the X and Y "
+      "tracks by their shared layers (and the SiPad point they reach), and "
+      "refit the pairs, instead of seeding X x Y tracklet crossings into the "
+      "CKF. False keeps the CKF path unchanged."};
+  Gaudi::Property<bool> m_projCKFFallback{
+      this, "ProjectiveCKFFallback", true,
+      "With ProjectiveStripTracking: still run the CKF iterations on the "
+      "SiTarget hits the projective pass left unused."};
+  Gaudi::Property<double> m_projRoadMin{
+      this, "ProjRoadMin", 0.5,
+      "Projective following: road half-width at the last hit [mm]."};
+  Gaudi::Property<double> m_projRoadSlope{
+      this, "ProjRoadSlope", 0.03,
+      "Projective following: road growth per mm of beam distance from the "
+      "last hit [rad] -- a few times the scattering angle of a ~1 GeV "
+      "particle per X0 of absorber."};
+  Gaudi::Property<double> m_projHeadRoadMin{
+      this, "ProjHeadRoadMin", 0.5,
+      "Projective following UPSTREAM (towards the vertex, where the "
+      "particles converge): road half-width at the first hit [mm]."};
+  Gaudi::Property<double> m_projHeadRoadSlope{
+      this, "ProjHeadRoadSlope", 0.03,
+      "Projective following upstream: road growth per mm [rad]."};
+  Gaudi::Property<int> m_projHeadFitPoints{
+      this, "ProjHeadFitPoints", 3,
+      "Projective following upstream: hits behind the local line (a longer "
+      "lever than downstream keeps the head on its own particle)."};
+  Gaudi::Property<int> m_projMaxHoles{
+      this, "ProjMaxHoles", 3,
+      "Projective following: consecutive layers without a hit on the road "
+      "before a projection track stops."};
+  Gaudi::Property<int> m_projMinLayers{
+      this, "ProjMinLayers", 4,
+      "Projective following: minimum layers of one projection track."};
+  Gaudi::Property<int> m_projFitPoints{
+      this, "ProjFitPoints", 3,
+      "Projective following: hits behind the local line that predicts the "
+      "next layer."};
+  Gaudi::Property<int> m_projHeadMaxHoles{
+      this, "ProjHeadMaxHoles", -1,
+      "Projective following upstream: consecutive layers without a hit "
+      "before the head stops (< 0: ProjMaxHoles). Upstream of its vertex a "
+      "particle leaves nothing, so every hole jumped there invites "
+      "back-splash."};
+  Gaudi::Property<double> m_projHeadRewalk{
+      this, "ProjHeadRewalk", 0.0,
+      "Projective following: once a projection track is complete, drop "
+      "this fraction of its hits at the upstream end and follow it back "
+      "again from what remains (0: off). The Hough tracklet a track grew "
+      "from is taken whole, within the seeding residual window; near the "
+      "vertex that window holds the neighbours too, and the re-walk "
+      "re-chooses those hits from the track's own downstream lines."};
+  Gaudi::Property<int> m_projVertexHeadLayers{
+      this, "ProjVertexHeadLayers", 0,
+      "Projective following: after pairing, find a provisional vertex of the "
+      "paired tracks (within this many layer pitches of their first hits) "
+      "and re-choose the head of every track that points back to it on the "
+      "line from the vertex to the track, within the head road (0: off). "
+      "Near the vertex every particle of the interaction converges, and a "
+      "free road there picks its neighbours' hits."};
+  Gaudi::Property<int> m_projMaxPeaks{
+      this, "ProjMaxPeaks", 40,
+      "Projective following: Hough tracklets per window and projection."};
+  Gaudi::Property<double> m_projPairMinOverlap{
+      this, "ProjPairMinOverlap", 0.5,
+      "Pairing: minimum Jaccard overlap of the X and Y tracks' layer sets."};
+  Gaudi::Property<int> m_projPairMaxStartGap{
+      this, "ProjPairMaxStartGap", -1,
+      "Pairing: maximum difference [layers] between the first layers of the "
+      "X and Y tracks. Negative disables."};
+  Gaudi::Property<double> m_projPairShareOverlap{
+      this, "ProjPairShareOverlap", 0.0,
+      "Pairing: an unpaired projection track may share an already paired "
+      "partner when their layer overlap is at least this (two particles "
+      "merged in one view). 0 disables."};
+  Gaudi::Property<int> m_projPadLayers{
+      this, "ProjPadLayers", 3,
+      "Pairing: SiPad layers asked to confirm a pair reaching the SiTarget's end."};
+  Gaudi::Property<double> m_projPadWindow{
+      this, "ProjPadWindow", 8.0,
+      "Pairing: transverse window [mm] around the extrapolated (x, y) for a "
+      "SiPad point to confirm a pair."};
+  Gaudi::Property<std::vector<double>> m_projMomentumScan{
+      this, "ProjMomentumScan", {},
+      "Refit of a projective pair: momentum hypotheses [GeV]; the fit whose "
+      "chi2/ndf is closest to 1 is kept (multiple-scattering momentum in the "
+      "field-free detector). Empty: SeedMomentum only."};
+  // ---- Vertex finding (PHASE 4.5) -----------------------------------------
+  Gaudi::Property<bool> m_vertexFinding{
+      this, "VertexFinding", false,
+      "Find vertices from the written tracks' upstream SiTarget states (see "
+      "vtx::find) and write them to OutputVertices. Off: the collection is "
+      "written empty."};
+  Gaudi::Property<std::string> m_outVertices{
+      this, "OutputVertices", "SiTargetVertices",
+      "Vertex collection, best (primary candidate, type 1) first. Position "
+      "and covariance in DD4hep coordinates [mm]; parameters hold the "
+      "members as (collection, index) pairs, collection 0/1/2/3 = "
+      "SiTarget/SiPad/MTC/Global tracks."};
+  Gaudi::Property<int> m_vtxMinHits{
+      this, "VtxMinHits", 6,
+      "A track enters the vertex search with at least this many SiTarget "
+      "measurements."};
+  Gaudi::Property<double> m_vtxTrackChi2{
+      this, "VtxTrackChi2", 9.0,
+      "A track belongs to a vertex when its chi2 there (2 dof, KF state "
+      "uncertainties projected upstream) is below this."};
+  Gaudi::Property<double> m_vtxPosFloor{
+      this, "VtxPosFloor", 0.3,
+      "Added in quadrature to every line's position uncertainty [mm]. The KF "
+      "error at a track's first hit is the strip resolution, but a head "
+      "picked among converging particles misses the vertex by a few tenths "
+      "of a mm (pull ~9 on nutau4k); vtx_emulate.py scans it."};
+  Gaudi::Property<double> m_vtxMaxGapLayers{
+      this, "VtxMaxGapLayers", 1.0,
+      "A track belongs to a vertex only if its first SiTarget measurement is "
+      "at most this many layer pitches downstream of it (and at most half a "
+      "pitch upstream). The pitch is measured from the event's SiTarget "
+      "measurement surfaces."};
+  Gaudi::Property<int> m_vtxMaxVertices{
+      this, "VtxMaxVertices", 5, "Vertices written per event at most."};
+  Gaudi::Property<bool> m_vertexFromHits{
+      this, "VertexFromHits", false,
+      "With VertexFinding: the primary vertex (type 1) from the SiTarget strip "
+      "hits (hitvtx::find): the most upstream group of hits that continues "
+      "into the next plane, in both views. A track vertex at the same place "
+      "gives it its transverse position and members. Needs no track, so it "
+      "also sees the hadrons that interact in the first plates. Off: the "
+      "first track vertex is the primary."};
+  Gaudi::Property<int> m_vtxHitGroupMin{
+      this, "VtxHitGroupMin", 2,
+      "Hit vertex: hits a plane's group needs, and the next plane needs near it."};
+  Gaudi::Property<double> m_vtxHitGroupWidth{
+      this, "VtxHitGroupWidth", 1.0,
+      "Hit vertex: width of a plane's group, and of the upstream extension "
+      "window [mm]."};
+  Gaudi::Property<double> m_vtxHitContinueWidth{
+      this, "VtxHitContinueWidth", 4.0,
+      "Hit vertex: the next plane of the view must hold VtxHitGroupMin hits "
+      "within this distance of the group [mm]."};
+  Gaudi::Property<double> m_vtxHitTrackMaxDr{
+      this, "VtxHitTrackMaxDr", 5.0,
+      "Hit vertex: a track vertex within one layer pitch along the beam and "
+      "this far transversely [mm] replaces its transverse position."};
+  Gaudi::Property<double> m_projOutlierChi2{
+      this, "ProjOutlierChi2", 16.0,
+      "Refit of a projective pair: the worst measurement is dropped while its "
+      "chi2 exceeds this (up to a third of the hits)."};
+  Gaudi::Property<double> m_projDedxWeight{
+      this, "ProjDedxWeight", 0.0,
+      "Pairing: score -= ProjDedxWeight * |ln(<dE>_X / <dE>_Y)|, truncated "
+      "means: the two views of one particle sample the same dE/dx (a slow "
+      "proton is several MIPs in both). 0 disables."};
+  Gaudi::Property<double> m_projPadWeight{
+      this, "ProjPadWeight", 0.5,
+      "Pairing: score = layer overlap + ProjPadWeight * confirmed fraction."};
+
   // `pool` is the detector's own (possibly hit-masked) measurements; `allMeas`
   // is the full event, needed only for the SiPad points that resolve SiTarget
   // ghosts.
@@ -978,9 +1188,14 @@ private:
       m_localHandles;                         // index = detID
   mutable std::unique_ptr<k4FWCore::DataHandle<edm4hep::TrackCollection>>
       m_globalHandle;
+  mutable std::unique_ptr<k4FWCore::DataHandle<edm4hep::VertexCollection>>
+      m_vertexHandle;
 
   mutable std::unique_ptr<dd4hep::DDSegmentation::BitFieldCoder> m_siTargetBitField;
   mutable std::unique_ptr<dd4hep::DDSegmentation::BitFieldCoder> m_mtcBitField;
+  // Hit vertex: X sensor -> middle of the absorber in front of it [mm], and
+  // the variance of the depth inside that absorber (uniform), from DD4hep.
+  double m_hitVtxBack = 0.0, m_hitVtxDepthVar = 0.0;
 
   ServiceHandle<ISNDGeoSvc> m_geoSvc{
       this, "GeoSvc", "ACTSGeoSvc", "ACTS geometry service"};
@@ -1188,6 +1403,668 @@ std::vector<LinePeak> houghLine(const std::vector<ViewPoint>& v, double zRef,
     peaks.push_back(std::move(pk));
   }
   return peaks;
+}
+
+// ---------------------------------------------------------------------------
+// Projective pattern recognition for a 1D X/Y strip detector (the SiTarget).
+//
+// WHY. The CKF on 1D strips mixes particles. A strip measures one coordinate
+// and leaves the other free, so a candidate can take particle A's X strips and
+// particle B's Y strips without paying any chi2: the free coordinate absorbs
+// the jump. Seeding from every X tracklet x Y tracklet pair (N^2 crossings, N
+// of them real) then hands the CKF ghost starts, and the per-seed hit masking
+// lets the first ghost to be accepted consume the hits of BOTH particles.
+// Measured on 4000 GENIE nu_tau interactions (tracks_eval.py, 2026-10-27):
+// SiTargetTracks are 33 % fakes, 28 % of the charged hadrons from a SiTarget
+// vertex end up inside another particle's track and 17 % are never used, while
+// a straight line through each particle's own strips puts the vertex at
+// 0.4 mm in z and 60 um transverse: the information is there.
+//
+// HOW. Each projection is a clean 2D problem with 75 um strips, so the
+// particles are followed in X-z and in Y-z SEPARATELY (Hough tracklets per
+// window, extended layer by layer on a road around the local line of the last
+// few hits), and only whole projection tracks are paired afterwards. The
+// pairing uses what the two planes of one particle share: the same layers
+// (start, stop at an interaction, exit) and, for tracks reaching the end of
+// the detector, the same unambiguous 2D point in the next detector (SiPad).
+// Two particles that cross the same layers and leave the detector together
+// stay ambiguous -- no two-view strip detector can resolve that -- but their
+// projections, which is what a vertex is built from, are each right.
+// ---------------------------------------------------------------------------
+
+struct ProjHit {
+  double      c;       // measured coordinate (X for view 0, Y for view 1) [mm]
+  double      z;       // beam position of the plane [mm]
+  int         layer;   // layer ordinal within the detector
+  int         view;    // 0 = measures X, 1 = measures Y
+  std::size_t mi;      // index into the event's measurement vector
+  double      e = 0;   // deposited energy
+};
+
+struct ProjPadPoint { double x, y, z; };
+
+// ---- Vertex finding (PHASE 4.5) -------------------------------------------
+// A written track near its most upstream SiTarget measurement, as a straight
+// line in ACTS global coordinates (x = beam; the SiTarget has no field):
+//   (y, z) = (y0, z0) + (ty, tz) * (x - x0).
+// The uncertainties are the smoothed KF ones there, which already carry the
+// multiple scattering of the tungsten the track crossed; projected upstream
+// they grow as varPos + s^2 * varSlope with s the distance travelled back.
+struct VtxLine {
+  double x0 = 0.0, y0 = 0.0, z0 = 0.0, ty = 0.0, tz = 0.0;
+  double varPos = 0.0, varTy = 0.0, varTz = 0.0;
+  int    coll = -1, index = -1;   // output collection code and position in it
+};
+
+struct VtxConfig {
+  double trackChi2 = 9.0;   // a member's chi2 (2 dof) at the vertex
+  double maxGap = 33.0;     // vertex at most this far upstream of a member's first hit [mm]
+  double tol = 5.5;         // ... and at most this far downstream of it [mm]
+  int    minTracks = 2, maxVertices = 5, iterations = 3;
+};
+
+struct VtxFit {
+  Eigen::Vector3d pos = Eigen::Vector3d::Zero();   // ACTS global
+  Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+  double chi2 = 0.0;
+  std::vector<std::size_t> members;
+};
+
+namespace vtx {
+
+double chi2(const VtxLine& l, const Eigen::Vector3d& v) {
+  const double s  = std::max(0.0, l.x0 - v.x());
+  const double ry = v.y() - (l.y0 + l.ty * (v.x() - l.x0));
+  const double rz = v.z() - (l.z0 + l.tz * (v.x() - l.x0));
+  return ry * ry / (l.varPos + s * s * l.varTy) + rz * rz / (l.varPos + s * s * l.varTz);
+}
+
+// Weighted least squares point of the lines `m`; the weights depend on how
+// far upstream the point is, so the fit is iterated from `v`'s start value.
+// False when the lines do not fix the beam coordinate (near-parallel).
+bool fit(const std::vector<VtxLine>& L, const std::vector<std::size_t>& m,
+         double maxSigmaX, VtxFit& f, int iterations) {
+  for (int it = 0; it < iterations; ++it) {
+    Eigen::Matrix3d A = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d b = Eigen::Vector3d::Zero();
+    for (std::size_t i : m) {
+      const auto& l = L[i];
+      const double s  = std::max(0.0, l.x0 - f.pos.x());
+      const double sy = l.varPos + s * s * l.varTy, sz = l.varPos + s * s * l.varTz;
+      // y - ty*x = y0 - ty*x0 and z - tz*x = z0 - tz*x0, linear in the point.
+      const Eigen::Vector3d gy(-l.ty, 1.0, 0.0), gz(-l.tz, 0.0, 1.0);
+      A += gy * gy.transpose() / sy + gz * gz.transpose() / sz;
+      b += gy * (l.y0 - l.ty * l.x0) / sy + gz * (l.z0 - l.tz * l.x0) / sz;
+    }
+    Eigen::FullPivLU<Eigen::Matrix3d> lu(A);
+    if (!lu.isInvertible()) return false;
+    f.cov = lu.inverse();
+    if (!(f.cov(0, 0) > 0.0) || std::sqrt(f.cov(0, 0)) > maxSigmaX) return false;
+    f.pos = f.cov * b;
+  }
+  f.chi2 = 0.0;
+  for (std::size_t i : m) f.chi2 += chi2(L[i], f.pos);
+  return true;
+}
+
+// Vertices, best first. Every pair of free lines seeds a candidate; it takes
+// every free line that starts just downstream of it and is compatible, is
+// refitted, and is ranked by multiplicity, then by how far upstream it is
+// (secondary vertices -- conversions, interactions, decays -- lie downstream
+// of the primary). The winner's lines are removed and the search repeats.
+// Ranking on multiplicity first is what keeps two secondaries or fakes that
+// happen to cross upstream from taking the primary's place.
+std::vector<VtxFit> find(const std::vector<VtxLine>& L, const VtxConfig& c) {
+  std::vector<VtxFit> out;
+  std::vector<bool> taken(L.size(), false);
+  auto compatible = [&](const VtxLine& l, const VtxFit& f) {
+    return l.x0 >= f.pos.x() - c.tol && l.x0 <= f.pos.x() + c.maxGap &&
+           chi2(l, f.pos) <= c.trackChi2;
+  };
+  const double maxSigmaX = c.maxGap;
+  while (static_cast<int>(out.size()) < c.maxVertices) {
+    std::optional<VtxFit> best;
+    for (std::size_t i = 0; i < L.size(); ++i) {
+      if (taken[i]) continue;
+      for (std::size_t j = i + 1; j < L.size(); ++j) {
+        if (taken[j]) continue;
+        VtxFit f;
+        f.members = {i, j};
+        f.pos = Eigen::Vector3d(std::min(L[i].x0, L[j].x0), 0.5 * (L[i].y0 + L[j].y0),
+                                0.5 * (L[i].z0 + L[j].z0));
+        if (!fit(L, f.members, maxSigmaX, f, c.iterations)) continue;
+        if (!compatible(L[i], f) || !compatible(L[j], f)) continue;
+        for (int it = 0; it < c.iterations; ++it) {
+          std::vector<std::size_t> mem;
+          for (std::size_t k = 0; k < L.size(); ++k)
+            if (!taken[k] && compatible(L[k], f)) mem.push_back(k);
+          if (static_cast<int>(mem.size()) < c.minTracks) { f.members.clear(); break; }
+          if (mem == f.members) break;
+          VtxFit g = f;
+          g.members = mem;
+          if (!fit(L, g.members, maxSigmaX, g, c.iterations)) break;
+          f = std::move(g);
+        }
+        if (static_cast<int>(f.members.size()) < c.minTracks) continue;
+        const bool better = !best ||
+            f.members.size() > best->members.size() ||
+            (f.members.size() == best->members.size() && f.pos.x() < best->pos.x());
+        if (better) best = std::move(f);
+      }
+    }
+    if (!best) break;
+    for (std::size_t k : best->members) taken[k] = true;
+    out.push_back(std::move(*best));
+  }
+  return out;
+}
+
+}  // namespace vtx
+
+// ---- Vertex from the SiTarget strip hits (PHASE 4.5) ------------------------
+// Every charged particle of the interaction crosses the first planes
+// downstream of the vertex within a few tenths of a mm of its transverse
+// position, and the group spreads out plane by plane; upstream of it there
+// are only stray hits (back-splash, overlay). No track is needed, so the
+// hadrons that interact in the first plates -- 42 % of the charged primaries
+// on nutau4k, almost never tracked -- still point at it. Prototype and study:
+// Optimization/Analysis/pfa/nutau/hit_vertex.py (xchain).
+struct HitVtxConfig {
+  int    groupMin = 2;          // hits of a group
+  double groupWidth = 1.0;      // [mm]
+  double continueWidth = 4.0;   // next plane: >= groupMin hits this close [mm]
+  double backWidth = 1.0;       // upstream extension window [mm]
+  double pairWidth = 0.3;       // transverse refit: cluster of intercepts [mm]
+  double slopeMax = 1.5;
+  double pitch = 11.0;          // layer pitch [mm], measured per event
+  double back = 2.9;            // X sensor -> middle of the absorber upstream [mm]
+};
+
+namespace hitvtx {
+
+struct Plane { double z; std::vector<double> u; };   // one view's plane, u sorted
+
+// Densest window of width w in sorted u: (size, median of its values).
+std::pair<int, double> densest(const std::vector<double>& u, double w) {
+  int best = 0;
+  std::size_t k0 = 0;
+  for (std::size_t i = 0, j = 0; i < u.size(); ++i) {
+    while (j < u.size() && u[j] <= u[i] + w) ++j;
+    if (static_cast<int>(j - i) > best) { best = static_cast<int>(j - i); k0 = i; }
+  }
+  if (best == 0) return {0, 0.0};
+  return {best, 0.5 * (u[k0 + (best - 1) / 2] + u[k0 + best / 2])};
+}
+
+std::vector<double> near(const std::vector<double>& u, double c, double w) {
+  std::vector<double> out;
+  for (double x : u) if (std::abs(x - c) <= w) out.push_back(x);
+  return out;
+}
+
+double median(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  const std::size_t n = v.size();
+  return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+// Groups of one view that continue into its next plane, each stepped
+// upstream while the previous plane still holds groupMin hits near it
+// (the first plane after the vertex often has too few to start one).
+// (plane index, centre).
+std::vector<std::pair<std::size_t, double>> chainGroups(const std::vector<Plane>& P,
+                                                        const HitVtxConfig& c) {
+  std::vector<std::pair<std::size_t, double>> out;
+  for (std::size_t k = 0; k + 1 < P.size(); ++k) {
+    const auto [n, ctr] = densest(P[k].u, c.groupWidth);
+    if (n < c.groupMin) continue;
+    if (static_cast<int>(near(P[k + 1].u, ctr, c.continueWidth).size()) < c.groupMin) continue;
+    std::size_t kk = k;
+    double cc = ctr;
+    while (kk > 0) {
+      const auto nb = near(P[kk - 1].u, cc, c.backWidth);
+      if (static_cast<int>(nb.size()) < c.groupMin) break;
+      --kk;
+      cc = median(nb);
+    }
+    out.emplace_back(kk, cc);
+  }
+  return out;
+}
+
+// Transverse coordinate at zv: median of the densest cluster of intercepts of
+// the hit pairs between the group's plane and the next; the centre otherwise.
+double refine(const std::vector<Plane>& P, std::size_t k, double ctr, double zv,
+              const HitVtxConfig& c) {
+  if (k + 1 >= P.size()) return ctr;
+  const auto ua = near(P[k].u, ctr, c.continueWidth);
+  const auto ub = near(P[k + 1].u, ctr, 2.0 * c.continueWidth);
+  const double dz = P[k + 1].z - P[k].z;
+  std::vector<double> a;
+  for (double x : ua)
+    for (double y : ub) {
+      const double s = (y - x) / dz;
+      if (std::abs(s) <= c.slopeMax) a.push_back(x - s * (P[k].z - zv));
+    }
+  std::sort(a.begin(), a.end());
+  const auto [n, m] = densest(a, c.pairWidth);
+  return n >= 2 ? m : ctr;
+}
+
+// The vertex: the most upstream continuing X-view group (view 0, the planes
+// with the absorber upstream) that has a Y-view group within one pitch, `back`
+// upstream of its plane. A Y group may precede the vertex -- slow fragments
+// go backwards into the Y plane just upstream -- so the Y view never sets z.
+// ACTS global (beam, y = view 1, z = view 0).
+std::optional<Eigen::Vector3d> find(const std::array<std::vector<Plane>, 2>& V,
+                                    const HitVtxConfig& c) {
+  const auto cx = chainGroups(V[0], c);
+  const auto cy = chainGroups(V[1], c);
+  std::optional<std::array<double, 4>> best;   // zx, ux, zy, uy
+  std::size_t bx = 0, by = 0;
+  for (const auto& [ix, ux] : cx) {
+    const double zx = V[0][ix].z;
+    for (const auto& [iy, uy] : cy) {
+      const double zy = V[1][iy].z;
+      if (zy < zx - c.pitch || zy > zx + c.pitch) continue;
+      if (!best || zx < (*best)[0] ||
+          (zx == (*best)[0] && std::abs(zy - zx) < std::abs(V[1][by].z - zx))) {
+        best = std::array<double, 4>{zx, ux, zy, uy};
+        bx = ix; by = iy;
+      }
+    }
+  }
+  if (!best) return std::nullopt;
+  const double zv = (*best)[0] - c.back;
+  return Eigen::Vector3d(zv, refine(V[1], by, (*best)[3], zv, c),
+                         refine(V[0], bx, (*best)[1], zv, c));
+}
+
+}  // namespace hitvtx
+
+struct ProjConfig {
+  // Hough tracklets (the detector's own seeding settings).
+  int    winLayers = 22, stride = 11, minVotes = 3, minLayersSeed = 3, maxPeaks = 40;
+  double halfSize = 350.0, posBin = 1.0, slopeMax = 1.5, slopeBin = 0.005, residWin = 2.0;
+  // Road following.
+  double roadMin = 0.5, roadSlope = 0.03;   // tolerance = roadMin + roadSlope * dz [mm]
+  int    maxHoles = 3, minLayers = 4, fitPoints = 3;
+  // Upstream (towards the vertex), where every particle of the interaction
+  // converges: a longer lever and a narrower road, so the head of a track is
+  // not handed over to a neighbour. A shorter clean head beats a long wrong one.
+  double headRoadMin = 0.5, headRoadSlope = 0.03;
+  int    headFitPoints = 3, headMaxHoles = -1;   // < 0: maxHoles
+  double headRewalk = 0.0;   // fraction of the head re-followed from downstream
+  // Vertex-constrained head (projectiveCandidates): window [layers] around a
+  // provisional vertex of the paired tracks; 0 disables.
+  int    vertexHeadLayers = 0;
+  // Pairing.
+  double pairMinOverlap = 0.5, pairShareOverlap = 0.0;
+  int    pairMaxStartGap = -1;   // layers; < 0 disables
+  int    padLayers = 3;
+  double padWindow = 8.0, padWeight = 0.5;
+  double dedxWeight = 0.0;   // score -= dedxWeight * |ln(<dE>_X / <dE>_Y)|
+};
+
+// One X-view track and one Y-view track believed to be the same particle.
+struct ProjCandidate {
+  std::vector<std::size_t> mis;      // measurement indices, both views
+  double x0 = 0, tx = 0, y0 = 0, ty = 0, z0 = 0;   // front lines
+  double overlap = 0;                // layer Jaccard of the two views
+  int    padLayers = 0;              // SiPad layers confirming the pairing
+};
+
+namespace proj {
+
+struct Line {
+  double a = 0.0, b = 0.0, zRef = 0.0;
+  double at(double z) const { return a + b * (z - zRef); }
+};
+
+// Unweighted least squares through hits[idx], referenced at zRef.
+bool fitLine(const std::vector<ProjHit>& h, const std::vector<std::size_t>& idx,
+             double zRef, Line& out) {
+  double sw = 0, sz = 0, sc = 0, szz = 0, szc = 0;
+  for (std::size_t i : idx) {
+    const double dz = h[i].z - zRef;
+    sw += 1; sz += dz; sc += h[i].c; szz += dz * dz; szc += dz * h[i].c;
+  }
+  const double det = sw * szz - sz * sz;
+  if (sw < 2 || std::abs(det) < 1e-9) return false;
+  out.zRef = zRef;
+  out.b = (sw * szc - sz * sc) / det;
+  out.a = (sc - out.b * sz) / sw;
+  return true;
+}
+
+// The line through the k hits at one end of a z-sorted track.
+bool endLine(const std::vector<ProjHit>& h, const std::vector<std::size_t>& pts,
+             int k, bool back, Line& out) {
+  const std::size_t n = std::min<std::size_t>(std::max(2, k), pts.size());
+  std::vector<std::size_t> sub = back
+      ? std::vector<std::size_t>(pts.end() - n, pts.end())
+      : std::vector<std::size_t>(pts.begin(), pts.begin() + n);
+  return fitLine(h, sub, h[back ? pts.back() : pts.front()].z, out);
+}
+
+struct ViewTrack {
+  std::vector<std::size_t> pts;   // indices into the hit vector, z-sorted, one per layer
+  std::set<int> layers;
+  Line front, back;
+  double dedx = 0.0;              // truncated mean deposit (lowest 70 %)
+};
+
+// Landau tails make a plain mean useless over a few tens of planes.
+double truncatedMean(const std::vector<ProjHit>& h, const std::vector<std::size_t>& pts) {
+  std::vector<double> e;
+  for (std::size_t j : pts) if (h[j].e > 0) e.push_back(h[j].e);
+  if (e.empty()) return 0.0;
+  std::sort(e.begin(), e.end());
+  const std::size_t n = std::max<std::size_t>(1, (e.size() * 7) / 10);
+  return std::accumulate(e.begin(), e.begin() + n, 0.0) / n;
+}
+
+// Walk from one end of `pts`, layer by layer, taking the hit nearest the
+// local line. Unused hits are preferred; a used one is taken only when no
+// unused hit is on the road (two particles merged in this projection).
+void extend(const std::vector<ProjHit>& h,
+            const std::map<int, std::vector<std::size_t>>& byLayer,
+            const std::vector<int>& usedBy, std::vector<std::size_t>& pts,
+            int dir, int loL, int hiL, const ProjConfig& cfg) {
+  int holes = 0;
+  int L = h[dir > 0 ? pts.back() : pts.front()].layer;
+  const int    nFit  = dir > 0 ? cfg.fitPoints : cfg.headFitPoints;
+  const double rMin  = dir > 0 ? cfg.roadMin : cfg.headRoadMin;
+  const double rSlop = dir > 0 ? cfg.roadSlope : cfg.headRoadSlope;
+  const int    maxH  = dir > 0 || cfg.headMaxHoles < 0 ? cfg.maxHoles : cfg.headMaxHoles;
+  while (true) {
+    L += dir;
+    if (L < loL || L > hiL) break;
+    const auto it = byLayer.find(L);
+    if (it == byLayer.end()) {
+      if (++holes > maxH) break;
+      continue;
+    }
+    Line ln;
+    if (!endLine(h, pts, nFit, dir > 0, ln)) break;
+    const double zEnd = ln.zRef;
+    std::size_t best = 0, bestUsed = 0;
+    double dBest = std::numeric_limits<double>::max(), dUsed = dBest;
+    for (std::size_t j : it->second) {
+      const double d = std::abs(h[j].c - ln.at(h[j].z));
+      if (d > rMin + rSlop * std::abs(h[j].z - zEnd)) continue;
+      if (usedBy[j] == 0) { if (d < dBest) { dBest = d; best = j; } }
+      else if (d < dUsed) { dUsed = d; bestUsed = j; }
+    }
+    const bool found = dBest < std::numeric_limits<double>::max() ||
+                       dUsed < std::numeric_limits<double>::max();
+    if (!found) {
+      if (++holes > maxH) break;
+      continue;
+    }
+    const std::size_t take =
+        dBest < std::numeric_limits<double>::max() ? best : bestUsed;
+    if (dir > 0) pts.push_back(take); else pts.insert(pts.begin(), take);
+    holes = 0;
+  }
+}
+
+// Every particle's track in one projection.
+std::vector<ViewTrack> viewTracks(const std::vector<ProjHit>& h, int view,
+                                  const ProjConfig& cfg) {
+  std::vector<ViewTrack> out;
+  std::map<int, std::vector<std::size_t>> byLayer;
+  for (std::size_t i = 0; i < h.size(); ++i)
+    if (h[i].view == view) byLayer[h[i].layer].push_back(i);
+  if (byLayer.size() < static_cast<std::size_t>(cfg.minLayers)) return out;
+  const int loL = byLayer.begin()->first, hiL = byLayer.rbegin()->first;
+
+  // Tracklet seeds, window by window, one hit per layer: the support hit
+  // nearest the fitted line.
+  struct Seed { std::vector<std::size_t> pts; int votes; };
+  std::vector<Seed> seeds;
+  for (int wLo = loL; wLo <= hiL; wLo += std::max(1, cfg.stride)) {
+    const int wHi = wLo + std::max(2, cfg.winLayers) - 1;
+    std::vector<ViewPoint> v;
+    double zSum = 0.0;
+    for (auto it = byLayer.lower_bound(wLo); it != byLayer.end() && it->first <= wHi; ++it)
+      for (std::size_t j : it->second) {
+        v.push_back({h[j].c, h[j].z, 1, h[j].layer, j});
+        zSum += h[j].z;
+      }
+    if (static_cast<int>(v.size()) < cfg.minLayersSeed) continue;
+    const double zRef = zSum / v.size();
+    for (const auto& pk : houghLine(v, zRef, cfg.halfSize, cfg.posBin, cfg.slopeMax,
+                                    cfg.slopeBin, cfg.minVotes, cfg.residWin,
+                                    cfg.minLayersSeed, cfg.maxPeaks)) {
+      std::map<int, std::pair<double, std::size_t>> perLayer;
+      for (std::size_t s : pk.support) {
+        const double d = std::abs(v[s].c - (pk.c0 + pk.t * (v[s].z - zRef)));
+        auto [it, fresh] = perLayer.try_emplace(v[s].layer, d, v[s].src);
+        if (!fresh && d < it->second.first) it->second = {d, v[s].src};
+      }
+      Seed sd;
+      for (const auto& [l, dp] : perLayer) sd.pts.push_back(dp.second);
+      sd.votes = static_cast<int>(sd.pts.size());
+      seeds.push_back(std::move(sd));
+    }
+  }
+  std::stable_sort(seeds.begin(), seeds.end(),
+                   [](const Seed& a, const Seed& b) { return a.votes > b.votes; });
+
+  std::vector<int> usedBy(h.size(), 0);
+  for (const auto& sd : seeds) {
+    std::vector<std::size_t> pts;
+    for (std::size_t j : sd.pts) if (usedBy[j] == 0) pts.push_back(j);
+    if (static_cast<int>(pts.size()) < cfg.minLayersSeed) continue;
+    extend(h, byLayer, usedBy, pts, +1, loL, hiL, cfg);
+    extend(h, byLayer, usedBy, pts, -1, loL, hiL, cfg);
+    const int drop = static_cast<int>(cfg.headRewalk * pts.size());
+    if (drop > 0 && static_cast<int>(pts.size()) - drop >= std::max(2, cfg.headFitPoints)) {
+      pts.erase(pts.begin(), pts.begin() + drop);
+      extend(h, byLayer, usedBy, pts, -1, loL, hiL, cfg);
+    }
+    int unique = 0;
+    for (std::size_t j : pts) if (usedBy[j] == 0) ++unique;
+    const int n = static_cast<int>(pts.size());
+    if (n < cfg.minLayers || unique < std::max(cfg.minLayersSeed, n / 2)) continue;
+    ViewTrack t;
+    t.pts = std::move(pts);
+    for (std::size_t j : t.pts) { t.layers.insert(h[j].layer); ++usedBy[j]; }
+    if (!endLine(h, t.pts, cfg.fitPoints + 1, false, t.front) ||
+        !endLine(h, t.pts, cfg.fitPoints + 1, true, t.back)) continue;
+    t.dedx = truncatedMean(h, t.pts);
+    out.push_back(std::move(t));
+  }
+  return out;
+}
+
+// Re-choose the head of a projection track on the line from a vertex
+// (zv, cv) to its anchor, its headFitPoints-th hit downstream of the
+// vertex: in every layer in between, the hit nearest that line within the
+// head road. Hits upstream of the vertex are dropped. The line is pinned at
+// both ends, so it is far narrower than the free road that picked the head
+// in the first place, where every particle of the interaction converges.
+// False, and `pts` untouched, when the track does not point back to the
+// vertex within the head road or fewer than half of those layers give a hit.
+bool vertexHead(const std::vector<ProjHit>& h,
+                const std::map<int, std::vector<std::size_t>>& byLayer,
+                std::vector<std::size_t>& pts, double zv, double cv,
+                const ProjConfig& cfg) {
+  std::size_t i0 = 0;
+  while (i0 < pts.size() && h[pts[i0]].z <= zv) ++i0;
+  const std::size_t anchor = i0 + std::max(1, cfg.headFitPoints);
+  if (anchor + 2 > pts.size()) return false;
+  const auto& a = h[pts[anchor]];
+  // The track's direction from beyond its head must point back to the vertex.
+  std::vector<std::size_t> down(pts.begin() + anchor,
+                                pts.begin() + std::min(pts.size(),
+                                                       anchor + std::max(2, cfg.fitPoints)));
+  Line ln;
+  if (!fitLine(h, down, a.z, ln)) return false;
+  if (std::abs(ln.at(zv) - cv) > cfg.headRoadMin + cfg.headRoadSlope * (a.z - zv)) return false;
+  const double b = (a.c - cv) / (a.z - zv);
+  std::vector<std::size_t> head;
+  int layers = 0;
+  for (auto it = byLayer.begin(); it != byLayer.end() && it->first < a.layer; ++it) {
+    if (h[it->second.front()].z <= zv) continue;
+    ++layers;
+    std::size_t best = 0;
+    double dBest = cfg.headRoadMin;
+    bool ok = false;
+    for (std::size_t j : it->second) {
+      const double d = std::abs(h[j].c - (cv + b * (h[j].z - zv)));
+      if (d <= dBest) { dBest = d; best = j; ok = true; }
+    }
+    if (ok) head.push_back(best);
+  }
+  if (2 * static_cast<int>(head.size()) < layers) return false;
+  pts.erase(pts.begin(), pts.begin() + anchor);
+  pts.insert(pts.begin(), head.begin(), head.end());
+  return true;
+}
+
+}  // namespace proj
+
+// X tracks x Y tracks -> particles. `nLayers` is the detector's layer count
+// (pad confirmation is only asked of tracks that reach its end).
+std::vector<ProjCandidate> projectiveCandidates(
+    const std::vector<ProjHit>& hits, const std::vector<ProjPadPoint>& pads,
+    int nLayers, const ProjConfig& cfg) {
+  std::vector<ProjCandidate> out;
+  auto tx = proj::viewTracks(hits, 0, cfg);
+  auto ty = proj::viewTracks(hits, 1, cfg);
+  if (tx.empty() || ty.empty()) return out;
+
+  struct Pair { std::size_t a, b; double overlap; int pad; double score; };
+  std::vector<Pair> pairs;
+  const int endLayer = nLayers - 2 - cfg.maxHoles;
+  // SiPad layers by z, so "first padLayers layers" needs no layer numbering.
+  std::vector<double> padZ;
+  for (const auto& p : pads) padZ.push_back(p.z);
+  std::sort(padZ.begin(), padZ.end());
+  padZ.erase(std::unique(padZ.begin(), padZ.end(),
+                         [](double a, double b) { return std::abs(a - b) < 0.5; }),
+             padZ.end());
+  if (static_cast<int>(padZ.size()) > cfg.padLayers) padZ.resize(cfg.padLayers);
+
+  for (std::size_t a = 0; a < tx.size(); ++a) {
+    for (std::size_t b = 0; b < ty.size(); ++b) {
+      std::size_t inter = 0;
+      for (int l : tx[a].layers) inter += ty[b].layers.count(l);
+      const double uni = static_cast<double>(tx[a].layers.size() + ty[b].layers.size() - inter);
+      const double ov = uni > 0 ? inter / uni : 0.0;
+      if (ov < cfg.pairMinOverlap) continue;
+      // The X and Y planes of one layer share its ordinal, so the two views
+      // of one particle start in the same layer (up to a missed plane).
+      if (cfg.pairMaxStartGap >= 0 &&
+          std::abs(*tx[a].layers.begin() - *ty[b].layers.begin()) > cfg.pairMaxStartGap)
+        continue;
+      int pad = 0;
+      if (*tx[a].layers.rbegin() >= endLayer && *ty[b].layers.rbegin() >= endLayer) {
+        for (double z : padZ) {
+          const double x = tx[a].back.at(z), y = ty[b].back.at(z);
+          for (const auto& p : pads) {
+            if (std::abs(p.z - z) > 0.5) continue;
+            if (std::hypot(p.x - x, p.y - y) < cfg.padWindow) { ++pad; break; }
+          }
+        }
+      }
+      double score = ov + cfg.padWeight * (padZ.empty() ? 0.0
+                                           : static_cast<double>(pad) / padZ.size());
+      if (cfg.dedxWeight > 0.0 && tx[a].dedx > 0.0 && ty[b].dedx > 0.0)
+        score -= cfg.dedxWeight * std::abs(std::log(tx[a].dedx / ty[b].dedx));
+      pairs.push_back({a, b, ov, pad, score});
+    }
+  }
+  std::stable_sort(pairs.begin(), pairs.end(),
+                   [](const Pair& p, const Pair& q) { return p.score > q.score; });
+
+  // Vertex-constrained heads: a provisional vertex of the paired tracks'
+  // front lines (vtx::find, each line as uncertain as the head road the
+  // tracker itself allows), then every track that points back to it has its
+  // head re-chosen on the line to the vertex (proj::vertexHead).
+  auto vertexHeads = [&](const std::vector<Pair>& ps) {
+    std::map<int, std::pair<double, int>> layerZ;   // ordinal -> (sum z, n)
+    for (const auto& hh : hits) {
+      auto& e = layerZ[hh.layer];
+      e.first += hh.z;
+      ++e.second;
+    }
+    std::vector<double> pitches;
+    for (auto it = layerZ.begin(); std::next(it) != layerZ.end(); ++it) {
+      const auto nx = std::next(it);
+      pitches.push_back((nx->second.first / nx->second.second -
+                         it->second.first / it->second.second) / (nx->first - it->first));
+    }
+    if (pitches.empty()) return;
+    std::nth_element(pitches.begin(), pitches.begin() + pitches.size() / 2, pitches.end());
+    const double pitch = std::abs(pitches[pitches.size() / 2]);
+    std::vector<VtxLine> L;
+    for (const auto& p : ps) {
+      VtxLine l;
+      l.x0 = std::min(hits[tx[p.a].pts.front()].z, hits[ty[p.b].pts.front()].z);
+      l.y0 = tx[p.a].front.at(l.x0); l.ty = tx[p.a].front.b;
+      l.z0 = ty[p.b].front.at(l.x0); l.tz = ty[p.b].front.b;
+      l.varPos = std::pow(cfg.headRoadMin / 3.0, 2);
+      l.varTy = l.varTz = std::pow(cfg.headRoadSlope / 3.0, 2);
+      L.push_back(l);
+    }
+    VtxConfig vc;
+    vc.maxGap = cfg.vertexHeadLayers * pitch;
+    vc.tol = 0.5 * pitch;
+    vc.maxVertices = 1;
+    const auto found = vtx::find(L, vc);
+    if (found.empty()) return;
+    const Eigen::Vector3d v = found.front().pos;
+    std::array<std::map<int, std::vector<std::size_t>>, 2> byLayer;
+    for (std::size_t i = 0; i < hits.size(); ++i)
+      if (hits[i].view == 0 || hits[i].view == 1)
+        byLayer[hits[i].view][hits[i].layer].push_back(i);
+    auto redo = [&](proj::ViewTrack& t, int view, double cv) {
+      if (hits[t.pts.front()].z > v.x() + vc.maxGap) return;
+      if (!proj::vertexHead(hits, byLayer[view], t.pts, v.x(), cv, cfg)) return;
+      t.layers.clear();
+      for (std::size_t j : t.pts) t.layers.insert(hits[j].layer);
+      proj::endLine(hits, t.pts, cfg.fitPoints + 1, false, t.front);
+    };
+    for (const auto& p : ps) {
+      redo(tx[p.a], 0, v.y());
+      redo(ty[p.b], 1, v.z());
+    }
+  };
+
+  std::vector<bool> takenA(tx.size(), false), takenB(ty.size(), false);
+  auto emit = [&](const Pair& p) {
+    ProjCandidate c;
+    for (std::size_t j : tx[p.a].pts) c.mis.push_back(hits[j].mi);
+    for (std::size_t j : ty[p.b].pts) c.mis.push_back(hits[j].mi);
+    c.z0 = std::min(hits[tx[p.a].pts.front()].z, hits[ty[p.b].pts.front()].z);
+    c.x0 = tx[p.a].front.at(c.z0); c.tx = tx[p.a].front.b;
+    c.y0 = ty[p.b].front.at(c.z0); c.ty = ty[p.b].front.b;
+    c.overlap = p.overlap; c.padLayers = p.pad;
+    out.push_back(std::move(c));
+  };
+  std::vector<Pair> sel;
+  for (const auto& p : pairs) {
+    if (takenA[p.a] || takenB[p.b]) continue;
+    takenA[p.a] = takenB[p.b] = true;
+    sel.push_back(p);
+  }
+  if (cfg.vertexHeadLayers > 0 && sel.size() >= 2) vertexHeads(sel);
+  for (const auto& p : sel) emit(p);
+  // A projection track left without a partner may be a particle merged with
+  // another one in the OTHER view: pair it with an already taken track, but
+  // only on a near-identical layer pattern.
+  if (cfg.pairShareOverlap > 0.0) {
+    for (const auto& p : pairs) {
+      if (p.overlap < cfg.pairShareOverlap) continue;
+      if (takenA[p.a] && takenB[p.b]) continue;
+      takenA[p.a] = takenB[p.b] = true;
+      emit(p);
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -1420,6 +2297,9 @@ StatusCode ACTSSequentialTracker::initialize() {
     m_globalHandle = std::make_unique<
         k4FWCore::DataHandle<edm4hep::TrackCollection>>(
         m_outGlobal.value(), Gaudi::DataHandle::Writer, this);
+    m_vertexHandle = std::make_unique<
+        k4FWCore::DataHandle<edm4hep::VertexCollection>>(
+        m_outVertices.value(), Gaudi::DataHandle::Writer, this);
 
     m_siTargetBitField = std::make_unique<dd4hep::DDSegmentation::BitFieldCoder>(
         m_siTargetBitFieldStr.value());
@@ -1429,6 +2309,21 @@ StatusCode ACTSSequentialTracker::initialize() {
     if (!m_geoSvc.retrieve().isSuccess()) {
       error() << "[ACTSSequentialTracker] Failed to retrieve ACTSGeoSvc." << endmsg;
       return StatusCode::FAILURE;
+    }
+
+    // The SiTarget layer is W, module offset, X sensor, ...: an interaction
+    // in the W is, on average, half the W, the offset and half the sensor
+    // upstream of the X sensor's centre (SND_compact.xml slice order). The
+    // geometry service has loaded the compact by now.
+    if (m_vertexFromHits.value()) {
+      auto& desc = dd4hep::Detector::getInstance();
+      const double w   = desc.constant<double>("SiTarget_WThickness") / dd4hep::mm;
+      const double off = desc.constant<double>("SiTarget_module_offset") / dd4hep::mm;
+      const double si  = desc.constant<double>("SiTarget_sensor_thickness") / dd4hep::mm;
+      m_hitVtxBack = 0.5 * w + off + 0.5 * si;
+      m_hitVtxDepthVar = w * w / 12.0;
+      info() << "[ACTSSequentialTracker] hit vertex: X sensor -> absorber middle "
+             << m_hitVtxBack << " mm" << endmsg;
     }
 
     // The per-detector surface lists come from the geometry service, which
@@ -1528,6 +2423,7 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
     std::array<edm4hep::TrackCollection*, 3> localOut{};
     for (int det = 0; det < 3; ++det) localOut[det] = m_localHandles[det]->createAndPut();
     auto* globalOut = m_globalHandle->createAndPut();
+    auto* vertexOut = m_vertexHandle->createAndPut();
 
     const auto& allSurfaces = m_geoSvc->allSurfaces();
     const auto& gctx        = m_geoSvc->geometryContext();
@@ -1624,6 +2520,42 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
               [&](const SeqMeasurement& a, const SeqMeasurement& b) {
                 return a.surface->center(gctx).x() < b.surface->center(gctx).x();
               });
+
+    // The SiTarget strip planes for the hit vertex (PHASE 4.5), taken BEFORE
+    // the purge below: the purge removes exactly the dense hits around the
+    // vertex that the hit vertex is built from. Each strip's measured
+    // coordinate in ACTS global, as the calibrator places it (X strips:
+    // loc0 = -localCoord; Y strips: loc1 = +localCoord), on the global axis
+    // that local axis runs along -- checked, not assumed.
+    std::array<std::vector<hitvtx::Plane>, 2> hitVtxPlanes;
+    std::array<int, 2> hitVtxAxis{-1, -1};
+    if (m_vertexFinding.value() && m_vertexFromHits.value()) {
+      std::array<std::map<int, hitvtx::Plane>, 2> planes;
+      for (const auto& m : measurements) {
+        if (m.detectorID != 0 || m.is2D || !m.surface || (m.plane != 0 && m.plane != 1))
+          continue;
+        const int ord = m_geoSvc->layerOrdinalOf(m.surface);
+        if (ord < 0) continue;
+        const Acts::Vector2 loc = m.plane == 0 ? Acts::Vector2(-m.localCoord, 0.0)
+                                               : Acts::Vector2(0.0, m.localCoord);
+        const Acts::Vector3 g = m.surface->localToGlobal(gctx, loc, Acts::Vector3::UnitX());
+        if (hitVtxAxis[m.plane] < 0) {
+          const Acts::Vector2 step = m.plane == 0 ? Acts::Vector2(1.0, 0.0)
+                                                  : Acts::Vector2(0.0, 1.0);
+          const Acts::Vector3 d =
+              m.surface->localToGlobal(gctx, loc + step, Acts::Vector3::UnitX()) - g;
+          hitVtxAxis[m.plane] = std::abs(d.y()) > std::abs(d.z()) ? 1 : 2;
+        }
+        auto& p = planes[m.plane][ord];
+        p.z = m.surface->center(gctx).x();
+        p.u.push_back(g[hitVtxAxis[m.plane]]);
+      }
+      for (int w = 0; w < 2; ++w)
+        for (auto& [ord, p] : planes[w]) {
+          std::sort(p.u.begin(), p.u.end());
+          hitVtxPlanes[w].push_back(std::move(p));
+        }
+    }
 
     // =====================================================================
     // PHASE 1 — density purge of the measurement pool (shower cleaning)
@@ -1848,7 +2780,7 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
     Acts::DirectNavigator kfNavigator;
     SeqKFPropagator kfPropagator(std::move(kfStepper), std::move(kfNavigator));
     SeqKF kf(std::move(kfPropagator),
-             Acts::getDefaultLogger("SeqKF", Acts::Logging::WARNING));
+             Acts::getDefaultLogger("SeqKF", static_cast<Acts::Logging::Level>(m_actsLogLevel.value())));
 
     Acts::PropagatorPlainOptions pOptions(gctx, m_mctx);
     pOptions.direction = Acts::Direction::Forward();
@@ -1911,16 +2843,49 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
     // Fitted states at the two ends of a track, in ACTS global coordinates.
     // Ordered by beam (ACTS x), so `first` is upstream and `second` downstream
     // regardless of the order ACTS happens to store the states in.
+    // A state can report hasSmoothed() with the component allocated but never
+    // written (seen with valgrind; on GENIE entry 1907 a smoothed front state
+    // read loc0 = 1e17 with a negative covariance). Fed to a CKF as its start,
+    // that crashes ACTS in TrackStateProxy::previous; fed to a refit, it is
+    // a silent bad start. So every consumer of a state's parameters takes
+    // them through this check, smoothed first, then filtered.
+    auto saneParams = [](const Acts::BoundVector& bv,
+                         const Acts::BoundSquareMatrix& cov) {
+      if (!bv.allFinite() || !cov.allFinite()) return false;
+      if (std::abs(bv[Acts::eBoundLoc0]) > 1e5 ||
+          std::abs(bv[Acts::eBoundLoc1]) > 1e5) return false;
+      const double th = bv[Acts::eBoundTheta];
+      if (!(th > 0.0 && th < M_PI)) return false;
+      if (std::abs(bv[Acts::eBoundQOverP]) > 1e3) return false;
+      for (int i = 0; i < Acts::eBoundTime; ++i)
+        if (!(cov(i, i) > 0.0)) return false;
+      return true;
+    };
+    // Smoothed if sane, else filtered if sane, else nothing.
+    auto stateParams = [&](const auto& ts)
+        -> std::optional<std::pair<Acts::BoundVector, Acts::BoundSquareMatrix>> {
+      if (ts.hasSmoothed()) {
+        Acts::BoundVector bv = ts.smoothed();
+        Acts::BoundSquareMatrix c = ts.smoothedCovariance();
+        if (saneParams(bv, c)) return std::make_pair(bv, c);
+      }
+      if (ts.hasFiltered()) {
+        Acts::BoundVector bv = ts.filtered();
+        Acts::BoundSquareMatrix c = ts.filteredCovariance();
+        if (saneParams(bv, c)) return std::make_pair(bv, c);
+      }
+      return std::nullopt;
+    };
+
     auto endStatesOf = [&](const auto& track)
         -> std::optional<std::pair<SeqEndState, SeqEndState>> {
       std::vector<std::pair<double, SeqEndState>> states;
       for (const auto& ts : track.trackStatesReversed()) {
         if (!ts.typeFlags().test(Acts::TrackStateFlag::MeasurementFlag)) continue;
         if (ts.typeFlags().test(Acts::TrackStateFlag::OutlierFlag)) continue;
-        Acts::BoundVector bv;
-        if      (ts.hasSmoothed()) bv = ts.smoothed();
-        else if (ts.hasFiltered()) bv = ts.filtered();
-        else continue;
+        const auto sp = stateParams(ts);
+        if (!sp) continue;
+        const Acts::BoundVector bv = sp->first;
         const double phi = bv[Acts::eBoundPhi], theta = bv[Acts::eBoundTheta];
         Acts::Vector3 dir(std::sin(theta) * std::cos(phi),
                           std::sin(theta) * std::sin(phi),
@@ -1946,8 +2911,16 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
       const double xT = target->center(gctx).x();
       Acts::Vector3 pos = st.pos + st.dir * ((xT - st.pos.x()) / st.dir.x());
       Acts::Vector4 pos4(pos.x(), pos.y(), pos.z(), 0.0);
+      // q/p is unmeasured in the field-free silicon and can drift there (a
+      // refit start of q/p = -100, i.e. 10 MeV, was seen). Harmless without
+      // energy loss; with it, such a start ranges out in the first tungsten
+      // and the propagation fails. No muon worth tracking is below 0.5 GeV.
+      constexpr double kMaxAbsQoP = 1.0 / (0.5 * Acts::UnitConstants::GeV);
+      const double qop = (std::abs(st.qOverP) > kMaxAbsQoP)
+                             ? std::copysign(kMaxAbsQoP, st.qOverP)
+                             : st.qOverP;
       auto res = Acts::BoundTrackParameters::create(
-          gctx, target->getSharedPtr(), pos4, st.dir, st.qOverP, cov,
+          gctx, target->getSharedPtr(), pos4, st.dir, qop, cov,
           Acts::ParticleHypothesis::muon());
       if (!res.ok()) return std::nullopt;
       return *res;
@@ -1973,6 +2946,60 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
       if (!res.ok()) return std::nullopt;
       if ((*res).nMeasurements() < 3) return std::nullopt;
       return (*res).index();
+    };
+
+    // Fitted parameters carried UPSTREAM through the material, gaining the
+    // energy the fit's own model says the muon lost there (mean Bethe +
+    // radiative; multiple scattering only grows the covariance). Used to give
+    // a spliced chain the MTC-measured momentum where the momentum is not
+    // measured: as the combined refit's start, and for AtFirstHit.
+    using SeqBackProp = Acts::Propagator<SeqStepper, Acts::DirectNavigator>;
+    SeqBackProp backProp{SeqStepper(bField), Acts::DirectNavigator{}};
+    auto backPropagate = [&](const Acts::BoundTrackParameters& from,
+                             const Acts::Surface& target)
+        -> std::optional<Acts::BoundTrackParameters> {
+      const double xT = target.center(gctx).x();
+      const double xF = from.referenceSurface().center(gctx).x();
+      std::vector<const Acts::Surface*> seq;
+      for (const auto* sf : allSurfaces) {
+        const double x = sf->center(gctx).x();
+        if (x >= xT - 1e-3 && x <= xF + 1e-3) seq.push_back(sf);
+      }
+      SeqBackProp::Options<Acts::ActorList<Acts::MaterialInteractor>> bo(
+          gctx, m_mctx);
+      bo.direction = Acts::Direction::Backward();
+      bo.navigation.surfaces = seq;
+      bo.maxSteps  = static_cast<std::size_t>(m_maxPropSteps.value());
+      bo.stepping.maxStepSize = m_maxStepSize.value();
+      auto& mi = bo.actorList.template get<Acts::MaterialInteractor>();
+      mi.multipleScattering = true;
+      mi.energyLoss         = true;
+      auto res = backProp.propagate(from, target, bo);
+      if (!res.ok() || !res->endParameters) return std::nullopt;
+      return *res->endParameters;
+    };
+
+    // Fitted parameters (smoothed, else filtered) at a track's most upstream
+    // or most downstream measurement.
+    auto endParamsOf = [&](Acts::TrackIndexType idx, bool upstream)
+        -> std::optional<Acts::BoundTrackParameters> {
+      std::optional<Acts::BoundTrackParameters> best;
+      double bestX = 0.0;
+      for (const auto& ts : tracks.getTrack(idx).trackStatesReversed()) {
+        if (!ts.typeFlags().test(Acts::TrackStateFlag::MeasurementFlag)) continue;
+        if (ts.typeFlags().test(Acts::TrackStateFlag::OutlierFlag)) continue;
+        const double x = ts.referenceSurface().center(gctx).x();
+        if (best && (upstream ? x >= bestX : x <= bestX)) continue;
+        const auto sp = stateParams(ts);
+        if (!sp) continue;
+        best.emplace(ts.referenceSurface().getSharedPtr(), sp->first, sp->second,
+                     Acts::ParticleHypothesis::muon());
+        bestX = x;
+      }
+      return best;
+    };
+    auto frontParamsOf = [&](Acts::TrackIndexType idx) {
+      return endParamsOf(idx, true);
     };
 
     // =====================================================================
@@ -2027,6 +3054,200 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
         const int avail = m_geoSvc->nLayersOf(det) - firstLayer;
         return std::max(1, std::min(minMeas, avail));
       };
+
+      // ---- Projective pass (1D X/Y strip detector) ------------------------
+      if (det == 0 && m_projective.value()) {
+        auto perDetS = [](const auto& vec, auto scalar) {
+          return vec.empty() ? scalar : vec[0];
+        };
+        ProjConfig pc;
+        pc.winLayers = perDetS(m_seedWindowLayersPerDet.value(), m_seedWindowLayers.value());
+        pc.stride    = perDetS(m_seedWindowStridePerDet.value(), m_seedWindowStride.value());
+        pc.residWin  = perDetS(m_seedResidWindowPerDet.value(), m_seedResidWindow.value());
+        pc.posBin    = perDetS(m_houghBinSizePerDet.value(), m_houghBinSize.value());
+        pc.slopeBin  = perDetS(m_seedSlopeBinPerDet.value(), m_seedSlopeBin.value());
+        pc.slopeMax  = m_seedSlopeMax.value();
+        pc.halfSize  = m_houghHalfSize.value();
+        pc.minVotes  = m_houghMinVotes.value();
+        pc.minLayersSeed = std::max(2, m_seedMinLayers.value());
+        pc.maxPeaks  = m_projMaxPeaks.value();
+        pc.roadMin   = m_projRoadMin.value();
+        pc.roadSlope = m_projRoadSlope.value();
+        pc.headRoadMin   = m_projHeadRoadMin.value();
+        pc.headRoadSlope = m_projHeadRoadSlope.value();
+        pc.headFitPoints = m_projHeadFitPoints.value();
+        pc.headMaxHoles  = m_projHeadMaxHoles.value();
+        pc.headRewalk    = m_projHeadRewalk.value();
+        pc.vertexHeadLayers = m_projVertexHeadLayers.value();
+        pc.maxHoles  = m_projMaxHoles.value();
+        pc.minLayers = m_projMinLayers.value();
+        pc.fitPoints = m_projFitPoints.value();
+        pc.pairMinOverlap   = m_projPairMinOverlap.value();
+        pc.pairShareOverlap = m_projPairShareOverlap.value();
+        pc.pairMaxStartGap  = m_projPairMaxStartGap.value();
+        pc.padLayers = m_projPadLayers.value();
+        pc.padWindow = m_projPadWindow.value();
+        pc.padWeight = m_projPadWeight.value();
+        pc.dedxWeight = m_projDedxWeight.value();
+
+        std::vector<ProjHit> phits;
+        std::vector<ProjPadPoint> pads;
+        for (std::size_t i = 0; i < measurements.size(); ++i) {
+          const auto& m = measurements[i];
+          if (m.detectorID == 1 && m.is2D) {
+            pads.push_back({m.localCoord, m.localCoord2, m.surface->center(gctx).x()});
+          } else if (m.detectorID == 0 && !m.is2D && (m.plane == 0 || m.plane == 1)) {
+            const int ord = m_geoSvc->layerOrdinalOf(m.surface);
+            if (ord < 0) continue;
+            phits.push_back({m.localCoord, m.surface->center(gctx).x(), ord, m.plane, i,
+                             static_cast<double>(m.eDep)});
+          }
+        }
+        const auto cands = projectiveCandidates(phits, pads, m_geoSvc->nLayersOf(0), pc);
+
+        int nAcc = 0;
+        for (const auto& cd : cands) {
+          std::set<std::size_t> fp(cd.mis.begin(), cd.mis.end());
+          if (fp.size() < 3) continue;
+          const Acts::Surface* sfFront = nullptr;
+          for (std::size_t mIdx : fp) {
+            const auto* sf = measurements[mIdx].surface;
+            if (sfFront == nullptr || sf->center(gctx).x() < sfFront->center(gctx).x())
+              sfFront = sf;
+          }
+          const double zF = sfFront->center(gctx).x();
+          // DD4hep (x, y, z=beam) -> ACTS (beam, dd_y, dd_x), as for a seed.
+          Acts::Vector4 pos4;
+          pos4[Acts::ePos0] = zF;
+          pos4[Acts::ePos1] = cd.y0 + cd.ty * (zF - cd.z0);
+          pos4[Acts::ePos2] = cd.x0 + cd.tx * (zF - cd.z0);
+          pos4[Acts::eTime] = 0.0;
+          Acts::Vector3 dir(1.0, cd.ty, cd.tx);
+          dir.normalize();
+          // The detector has no field, so q/p is not measured by curvature and
+          // the KF's scattering model rests on an assumed momentum. At the
+          // 3 GeV prior a 0.5-1 GeV hadron scatters several times more per
+          // tungsten plate than the fit allows and is rejected on chi2. With
+          // ProjMomentumScan the pair is fitted at each hypothesis and the one
+          // whose chi2/ndf is closest to 1 is kept: a multiple-scattering
+          // momentum estimate, taken from the material model ACTS already has.
+          auto fitAt = [&](double qop)
+              -> std::optional<std::pair<Acts::TrackIndexType, double>> {
+            auto start = Acts::BoundTrackParameters::create(
+                gctx, sfFront->getSharedPtr(), pos4, dir, qop, refitCov,
+                Acts::ParticleHypothesis::muon());
+            if (!start.ok()) return std::nullopt;
+            auto r = refit(fp, *start, detSurfaces);
+            if (!r) return std::nullopt;
+            // Once more from the refit's own smoothed front state.
+            if (auto e2 = endStatesOf(tracks.getTrack(*r)))
+              if (auto s2 = paramsAtSurface(e2->first, sfFront, refitCov))
+                if (auto r2 = refit(fp, *s2, detSurfaces)) r = r2;
+            return std::make_pair(*r, chi2NdfOf(tracks.getTrack(*r)));
+          };
+          std::optional<Acts::TrackIndexType> rIdx;
+          double bestDev = std::numeric_limits<double>::max();
+          std::vector<double> hyps = m_projMomentumScan.value();
+          if (hyps.empty()) hyps.push_back(m_seedMomentum.value());
+          for (double pGeV : hyps) {
+            auto r = fitAt(-1.0 / (pGeV * Acts::UnitConstants::GeV));
+            if (!r) continue;
+            const double dev = std::abs(std::log(std::max(r->second, 1e-6)));
+            if (dev < bestDev) { bestDev = dev; rIdx = r->first; }
+          }
+          if (!rIdx) {
+            debug() << "[ACTSSequentialTracker] evt=" << evtNum
+                    << " projective pair (" << fp.size() << " hits): refit failed" << endmsg;
+            continue;
+          }
+          // The road is far wider than a strip's resolution (it has to follow
+          // scattering), so it can pick up a neighbour's strip, a delta ray
+          // or a shower hit where the particle's own is missing. Drop the
+          // worst measurement while it is above ProjOutlierChi2, up to a
+          // third of the hits, refitting each time.
+          const std::size_t maxDrop = fp.size() / 3;
+          for (std::size_t nDrop = 0; nDrop < maxDrop; ++nDrop) {
+            double worst = m_projOutlierChi2.value();
+            std::optional<std::size_t> worstIdx;
+            for (const auto& ts : tracks.getTrack(*rIdx).trackStatesReversed()) {
+              if (!ts.typeFlags().test(Acts::TrackStateFlag::MeasurementFlag)) continue;
+              if (!ts.hasUncalibratedSourceLink()) continue;
+              if (ts.chi2() > worst) {
+                worst = ts.chi2();
+                worstIdx = ts.getUncalibratedSourceLink().template get<SeqSourceLink>().index;
+              }
+            }
+            if (!worstIdx) break;
+            fp.erase(*worstIdx);
+            auto ends0 = endStatesOf(tracks.getTrack(*rIdx));
+            if (!ends0) break;
+            const Acts::Surface* sfF = nullptr;
+            for (std::size_t mIdx : fp) {
+              const auto* sf = measurements[mIdx].surface;
+              if (sfF == nullptr || sf->center(gctx).x() < sfF->center(gctx).x()) sfF = sf;
+            }
+            auto s3 = paramsAtSurface(ends0->first, sfF, refitCov);
+            if (!s3) break;
+            auto r3 = refit(fp, *s3, detSurfaces);
+            if (!r3) break;
+            rIdx = r3;
+          }
+          // The hypothesis was chosen with the outliers in; choose again.
+          if (hyps.size() > 1) {
+            bestDev = std::numeric_limits<double>::max();
+            for (double pGeV : hyps) {
+              auto r = fitAt(-1.0 / (pGeV * Acts::UnitConstants::GeV));
+              if (!r) continue;
+              const double dev = std::abs(std::log(std::max(r->second, 1e-6)));
+              if (dev < bestDev) { bestDev = dev; rIdx = r->first; }
+            }
+          }
+
+          auto trk = tracks.getTrack(*rIdx);
+          const int    ndf   = std::max(1, static_cast<int>(trk.nDoF()) - kHelixParams);
+          const double c2n   = trk.chi2() / static_cast<double>(ndf);
+          const int    nMeas = static_cast<int>(trk.nMeasurements());
+          auto tfp = fingerprintOf(trk);
+          std::set<int> segLayers;
+          for (std::size_t mIdx : tfp) {
+            const int ord = m_geoSvc->layerOrdinalOf(measurements[mIdx].surface);
+            if (ord >= 0) segLayers.insert(ord);
+          }
+          const int segSpan = segLayers.empty()
+              ? 0 : (*segLayers.rbegin() - *segLayers.begin() + 1);
+          const double completeness = segSpan > 0
+              ? static_cast<double>(segLayers.size()) / segSpan : 1.0;
+          const int minMeasHere = effMinMeas(segLayers.empty() ? -1 : *segLayers.begin());
+          if (nMeas < minMeasHere || c2n > segChi2Loose || completeness < minFrac) {
+            debug() << "[ACTSSequentialTracker] evt=" << evtNum
+                    << " projective pair rejected: nMeas=" << nMeas << " (min "
+                    << minMeasHere << ") chi2/ndf=" << c2n << " (max " << segChi2Loose
+                    << ") completeness=" << completeness << " overlap=" << cd.overlap
+                    << " pad=" << cd.padLayers << endmsg;
+            continue;
+          }
+          auto ends = endStatesOf(trk);
+          if (!ends) continue;
+          SeqSegment seg;
+          seg.det   = det;
+          seg.iteration = 0;
+          seg.idx   = *rIdx;
+          seg.fp    = std::move(tfp);
+          seg.chi2  = trk.chi2();
+          seg.ndf   = ndf;
+          seg.front = ends->first;
+          seg.back  = ends->second;
+          seg.seedX = cd.x0;
+          seg.seedY = cd.y0;
+          used.insert(seg.fp.begin(), seg.fp.end());
+          segments.push_back(std::move(seg));
+          ++nAcc;
+        }
+        debug() << "[ACTSSequentialTracker] evt=" << evtNum << " projective: "
+                << phits.size() << " strips, " << cands.size() << " pairs, "
+                << nAcc << " segments" << endmsg;
+        if (!m_projCKFFallback.value()) continue;
+      }
 
       for (int iteration = 0; iteration < 2; ++iteration) {
         const double chi2Cut = (iteration == 0)
@@ -2107,7 +3328,7 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
         SeqFixedNavigator ckfNavigator;
         ckfNavigator.surfaces.assign(detSurfaces.begin(), detSurfaces.end());
 
-        SeqStepper       ckfStepper(bField);
+        SeqCKFStepper    ckfStepper(bField);
         SeqCKFPropagator ckfPropagator(std::move(ckfStepper), std::move(ckfNavigator));
         SeqCKF ckf(std::move(ckfPropagator),
                    Acts::getDefaultLogger("SeqCKF", static_cast<Acts::Logging::Level>(m_actsLogLevel.value())));
@@ -2190,7 +3411,26 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
           auto   bestIdx = *candIdx;
 
           if (auto ends = endStatesOf(tracks.getTrack(*candIdx))) {
-            if (auto reseed = paramsAtSurface(ends->first, sfSeed, seedCov)) {
+            // The re-seed takes the momentum the first pass MEASURED, not
+            // SeedMomentum again: a CKF front state is only filtered and still
+            // sits at the prior, while its back state has seen every hit.
+            // Carried to the seed surface through the material, it is used
+            // only where it is better known than the prior (in field-free
+            // detectors it is not, and the prior stays). Its variance is
+            // doubled because the pass re-uses the hits that measured it.
+            SeqEndState from = ends->first;
+            Acts::BoundSquareMatrix reseedCov = seedCov;
+            if (auto bk = endParamsOf(*candIdx, false)) {
+              if (auto up = backPropagate(*bk, *sfSeed); up && up->covariance()) {
+                const double v =
+                    2.0 * (*up->covariance())(Acts::eBoundQOverP, Acts::eBoundQOverP);
+                if (v > 0.0 && v < seedCov(Acts::eBoundQOverP, Acts::eBoundQOverP)) {
+                  from.qOverP = up->parameters()[Acts::eBoundQOverP];
+                  reseedCov(Acts::eBoundQOverP, Acts::eBoundQOverP) = v;
+                }
+              }
+            }
+            if (auto reseed = paramsAtSurface(from, sfSeed, reseedCov)) {
               if (auto refIdx = runCKFPass(*reseed)) {
                 const double c2n = chi2NdfOf(tracks.getTrack(*refIdx));
                 if (c2n < bestC2n) { bestC2n = c2n; bestIdx = *refIdx; }
@@ -2215,10 +3455,30 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
             }
             auto ends = endStatesOf(tracks.getTrack(fromIdx));
             if (!ends || sfFront == nullptr) return std::nullopt;
-            auto start = paramsAtSurface(ends->first, sfFront, refitCov);
+            SeqEndState from = ends->first;
+            // In the MTC the refit linearises the energy loss in the iron at
+            // its start momentum, so the start q/p must be the measured one.
+            // A CKF result is only filtered: its FRONT state still carries
+            // about the seed prior (3 GeV), which ranges out in the MTC iron,
+            // and smoothing through those Jacobians left the written q/p
+            // jumping by tens of GeV between a track's first and last hit
+            // (GENIE MTC-only muons above 20 GeV: p_first < p_last in 31 %).
+            // The BACK state has seen every hit; carry it to the front.
+            if (det == 2) {
+              if (auto bk = endParamsOf(fromIdx, false))
+                if (auto up = backPropagate(*bk, *sfFront))
+                  from.qOverP = up->parameters()[Acts::eBoundQOverP];
+            }
+            auto start = paramsAtSurface(from, sfFront, refitCov);
             if (!start) return std::nullopt;
             auto rIdx = refit(hits, *start, detSurfaces);
             if (!rIdx) return std::nullopt;
+            // ...and once more around the refit's own smoothed front state.
+            if (det == 2) {
+              if (auto e2 = endStatesOf(tracks.getTrack(*rIdx)))
+                if (auto s2 = paramsAtSurface(e2->first, sfFront, refitCov))
+                  if (auto r2 = refit(hits, *s2, detSurfaces)) rIdx = r2;
+            }
             return std::make_pair(*rIdx, chi2NdfOf(tracks.getTrack(*rIdx)));
           };
           double refitC2n = bestC2n;
@@ -2244,8 +3504,14 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
           if (auto ends = endStatesOf(tracks.getTrack(bestIdx))) {
             if (ends->first.surface != nullptr &&
                 ends->first.surface != detSurfaces.front()) {
-              if (auto bstart = paramsAtSurface(ends->first, ends->first.surface,
-                                                seedCov)) {
+              // Started from the FITTED front state, with its covariance:
+              // at the seed covariance (10 mm, 0.1 rad) the backward search
+              // accepted hits 50 mm off the track in the vertex shower, and
+              // a refit of that union typically took q/p to several 1/GeV,
+              // ranged out in the iron and spun to the propagation step
+              // limit -- 21 % of the MTC backward fills on GENIE failed so,
+              // each burning 100000 steps.
+              if (auto bstart = endParamsOf(bestIdx, true)) {
                 if (auto bres = ckf.findTracks(*bstart, ckfOptionsBwd, tracks);
                     bres.ok()) {
                   std::set<std::size_t> bestUnion = fp;
@@ -2665,6 +3931,10 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
         for (std::size_t i = 0; i < segments.size(); ++i) {
           for (std::size_t j = 0; j < segments.size(); ++j) {
             if (i == j || segments[i].det != segments[j].det) continue;
+            // Projective SiTarget tracks are followed whole in each view; the
+            // merge windows (sized for MTC iron: 30 mm, 0.3 rad) would glue
+            // two particles of one vertex into one track there.
+            if (segments[i].det == 0 && m_projective.value()) continue;
             const auto& A = segments[i];
             const auto& B = segments[j];
             const double gap = B.front.pos.x() - A.back.pos.x();
@@ -2871,7 +4141,7 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
                   &tsc);
           SeqFixedNavigator nav;
           nav.surfaces = nbSurfaces;
-          SeqStepper stepper(bField);
+          SeqCKFStepper stepper(bField);
           SeqCKFPropagator prop(std::move(stepper), std::move(nav));
           SeqCKF extCkf(std::move(prop),
                         Acts::getDefaultLogger("SeqCKFExt",
@@ -3024,8 +4294,35 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
       }
       // Start from the chain's most upstream state, taken back to the very
       // first surface of the geometry — the sequence handed to the fitter.
-      auto start = paramsAtSurface(segments[chain.front()].front,
-                                   allSurfaces.front(), refitCov);
+      // Its q/p needs care now that the fit has energy loss. The upstream
+      // segments sit outside the field, so their q/p is the seed prior, and a
+      // 3 GeV start loses ~2 GeV in the target and SiPad tungsten and ranges
+      // out in the iron: 30 GeV gun muons' 3-chain refits failed on the
+      // propagation step limit and fell back to SiTarget+SiPad. Starting from
+      // the MTC's measured p instead (carried back through the material) is
+      // physically right but rejects most 3-chains, clean gun muons included
+      // (chi2/ndf 14-101): the SiTarget hits are not compatible with the
+      // multiple scattering of a 30 GeV muon at their 22 um strip errors, and
+      // the old 3 GeV hypothesis -- ten times the scattering -- is what the
+      // chain acceptance was tuned on. So keep that tolerance: start at the
+      // seed momentum PLUS the upstream loss, which reaches the MTC with
+      // about the seed momentum as before energy loss was on, or at the
+      // measured p when that is lower. The momentum written out does not
+      // come from this fit (see writeTrack).
+      SeqEndState from = segments[chain.front()].front;
+      for (std::size_t s : chain) {
+        if (segments[s].det != 2) continue;
+        auto mf = frontParamsOf(segments[s].idx);
+        if (!mf) continue;
+        auto up = backPropagate(*mf, *allSurfaces.front());
+        if (!up) continue;
+        const double pMtc  = mf->absoluteMomentum();
+        const double pBack = up->absoluteMomentum();
+        const double pStart = std::min(
+            pBack, m_seedMomentum.value() * Acts::UnitConstants::GeV + (pBack - pMtc));
+        from.qOverP = std::copysign(1.0 / pStart, mf->parameters()[Acts::eBoundQOverP]);
+      }
+      auto start = paramsAtSurface(from, allSurfaces.front(), refitCov);
       if (!start) return std::nullopt;
       auto idx = refit(unionFp, *start, allSurfaces);
       if (!idx) return std::nullopt;
@@ -3099,7 +4396,8 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
     // display) filter on `location` and are unaffected.
     auto writeTrack = [&](edm4hep::TrackCollection* out,
                           Acts::TrackIndexType idx, double chi2, int ndf,
-                          double ddx, double ddy, int typeMask) {
+                          double ddx, double ddy, int typeMask,
+                          std::optional<Acts::TrackIndexType> momIdx = std::nullopt) {
       auto finalTrack = tracks.getTrack(idx);
       auto track = out->create();
       track.setType(typeMask);
@@ -3127,9 +4425,65 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
           float varPhi = 0.f, varQoP = 0.f, varTanL = 0.f;
         };
         MomState firstHit, lastHit;
+        // Momentum state from smoothed parameters on a surface (all units and
+        // the sign convention in one place).
+        auto momFrom = [&](const Acts::Surface& surf, const Acts::BoundVector& bv,
+                           const Acts::BoundSquareMatrix& cov, float beamZ) {
+          const double theta = bv[Acts::eBoundTheta];
+          // var(tanLambda) from var(theta): tanLambda = cot(theta), so
+          // d(tanLambda)/d(theta) = -1/sin^2(theta).
+          const double s2 = std::sin(theta) * std::sin(theta);
+          const auto g = surf.localToGlobal(
+              gctx, Acts::Vector2(bv[Acts::eBoundLoc0], bv[Acts::eBoundLoc1]),
+              Acts::Vector3::UnitX());
+          MomState m;
+          m.valid  = true;
+          m.beamZ  = beamZ;
+          m.ddX    = static_cast<float>(g.z());
+          m.ddY    = static_cast<float>(g.y());
+          m.phi    = static_cast<float>(bv[Acts::eBoundPhi]);
+          m.tanLambda =
+              static_cast<float>(std::tan(M_PI / 2.0 - theta));
+          // q/p in 1/GeV (ACTS native energy unit is already GeV; the
+          // factor documents the unit rather than changing the number).
+          //
+          // The SIGN is flipped on purpose. This tracking geometry maps
+          // DD4hep (x, y, z) onto ACTS (z, y, x) — beam along ACTS x —
+          // which is an odd permutation, i.e. a reflection. A magnetic
+          // field is a pseudovector, so the physical By = -1.9 T of the
+          // MTC iron corresponds to +1.9 T in this frame; the fit is
+          // given -1.9 T and is self-consistent with the equally
+          // reflected measurements (the calibrator's loc0 = -ddX), so
+          // the trajectory and |q/p| come out right and nothing about
+          // the fit needs changing — but the CHARGE it infers is the
+          // mirror image of the real one. Measured on the 2000-event
+          // GENIE sample before this flip: q/p was negative for 99 % of
+          // true mu+ and for only 13 % of true mu-. Flipping it here
+          // keeps the convention where a consumer expects it: q/p < 0
+          // means a negative particle.
+          m.qOverP = static_cast<float>(-bv[Acts::eBoundQOverP] *
+                                        Acts::UnitConstants::GeV);
+          m.varPhi = static_cast<float>(
+              cov(Acts::eBoundPhi, Acts::eBoundPhi));
+          m.varQoP = static_cast<float>(
+              cov(Acts::eBoundQOverP, Acts::eBoundQOverP) *
+              Acts::UnitConstants::GeV * Acts::UnitConstants::GeV);
+          m.varTanL = (s2 > 1e-12)
+              ? static_cast<float>(
+                    cov(Acts::eBoundTheta, Acts::eBoundTheta) / (s2 * s2))
+              : 0.f;
+          return m;
+        };
+        // Detector of the most upstream state, and the smoothed parameters of
+        // the most upstream MTC state: see the AtFirstHit note after the loop.
+        int firstHitDet = -1;
+        const Acts::Surface* firstHitSurf = nullptr;
+        std::optional<Acts::BoundTrackParameters> mtcFront;
+        float mtcFrontZ = 0.f;
         while (true) {
           auto ts = mutableTraj.getTrackState(tipIdx);
           if (ts.hasCalibrated()) {
+            int stateDet = -1;
             // Point the Track at the TrackerHit3D this state was fitted to.
             // Without it a written track carries only geometry, and nothing
             // downstream can say which particle built it: MC-truth studies had
@@ -3142,6 +4496,7 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
                   ts.getUncalibratedSourceLink().template get<SeqSourceLink>().index;
               if (mIdx < measurements.size()) {
                 const auto& m = measurements[mIdx];
+                stateDet = m.detectorID;
                 const edm4hep::TrackerHit3DCollection* srcColl =
                     (m.detectorID == 0) ? stHits :
                     (m.detectorID == 1) ? spHits : mtcHits;
@@ -3186,52 +4541,21 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
             if (ts.hasSmoothed() || ts.hasFiltered()) {
               const Acts::BoundVector bv =
                   ts.hasSmoothed() ? ts.smoothed() : ts.filtered();
-              if (ts.hasSmoothed()) {
-                const double theta = bv[Acts::eBoundTheta];
+              if (ts.hasSmoothed() &&
+                  saneParams(ts.smoothed(), ts.smoothedCovariance())) {
                 const auto cov = ts.smoothedCovariance();
-                // var(tanLambda) from var(theta): tanLambda = cot(theta), so
-                // d(tanLambda)/d(theta) = -1/sin^2(theta).
-                const double s2 = std::sin(theta) * std::sin(theta);
-                const auto g = surf.localToGlobal(
-                    gctx, Acts::Vector2(bv[Acts::eBoundLoc0], bv[Acts::eBoundLoc1]),
-                    Acts::Vector3::UnitX());
-                MomState m;
-                m.valid  = true;
-                m.beamZ  = beamZ;
-                m.ddX    = static_cast<float>(g.z());
-                m.ddY    = static_cast<float>(g.y());
-                m.phi    = static_cast<float>(bv[Acts::eBoundPhi]);
-                m.tanLambda =
-                    static_cast<float>(std::tan(M_PI / 2.0 - theta));
-                // q/p in 1/GeV (ACTS native energy unit is already GeV; the
-                // factor documents the unit rather than changing the number).
-                //
-                // The SIGN is flipped on purpose. This tracking geometry maps
-                // DD4hep (x, y, z) onto ACTS (z, y, x) — beam along ACTS x —
-                // which is an odd permutation, i.e. a reflection. A magnetic
-                // field is a pseudovector, so the physical By = -1.9 T of the
-                // MTC iron corresponds to +1.9 T in this frame; the fit is
-                // given -1.9 T and is self-consistent with the equally
-                // reflected measurements (the calibrator's loc0 = -ddX), so
-                // the trajectory and |q/p| come out right and nothing about
-                // the fit needs changing — but the CHARGE it infers is the
-                // mirror image of the real one. Measured on the 2000-event
-                // GENIE sample before this flip: q/p was negative for 99 % of
-                // true mu+ and for only 13 % of true mu-. Flipping it here
-                // keeps the convention where a consumer expects it: q/p < 0
-                // means a negative particle.
-                m.qOverP = static_cast<float>(-bv[Acts::eBoundQOverP] *
-                                              Acts::UnitConstants::GeV);
-                m.varPhi = static_cast<float>(
-                    cov(Acts::eBoundPhi, Acts::eBoundPhi));
-                m.varQoP = static_cast<float>(
-                    cov(Acts::eBoundQOverP, Acts::eBoundQOverP) *
-                    Acts::UnitConstants::GeV * Acts::UnitConstants::GeV);
-                m.varTanL = (s2 > 1e-12)
-                    ? static_cast<float>(
-                          cov(Acts::eBoundTheta, Acts::eBoundTheta) / (s2 * s2))
-                    : 0.f;
-                if (!firstHit.valid || m.beamZ < firstHit.beamZ) firstHit = m;
+                const MomState m = momFrom(surf, bv, cov, beamZ);
+                if (!firstHit.valid || m.beamZ < firstHit.beamZ) {
+                  firstHit = m;
+                  firstHitDet = stateDet;
+                  firstHitSurf = &surf;
+                }
+                if (stateDet == 2 && (!mtcFront || beamZ < mtcFrontZ)) {
+                  mtcFront.emplace(surf.getSharedPtr(), bv,
+                                   Acts::BoundSquareMatrix(cov),
+                                   Acts::ParticleHypothesis::muon());
+                  mtcFrontZ = beamZ;
+                }
                 if (!lastHit.valid  || m.beamZ > lastHit.beamZ)  lastHit  = m;
               }
               edm4ts.phi = static_cast<float>(bv[Acts::eBoundPhi]);
@@ -3308,6 +4632,71 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
                           edm4hep::TrackParams::tanLambda);
           track.addToTrackStates(ms);
         };
+        // A spliced track takes its MOMENTUM from its MTC segment's own fit,
+        // not from the combined refit. The combined refit linearises the
+        // energy loss in the upstream tungsten at its start momentum; started
+        // from the seed prior, that dragged q/p in the MTC too (30 GeV gun
+        // muons: 2.4-11 GeV at the MTC front). It now starts from the MTC
+        // q/p (see tryChain), but the MTC segment remains the one fit whose
+        // q/p is measured with nothing unmeasured upstream to bias it.
+        if (momIdx) {
+          const auto mt = tracks.getTrack(*momIdx);
+          MomState mFirst, mLast;
+          std::optional<Acts::BoundTrackParameters> mFront;
+          float mFrontZ = 0.f;
+          for (const auto& ts : mt.trackStatesReversed()) {
+            if (!ts.typeFlags().test(Acts::TrackStateFlag::MeasurementFlag)) continue;
+            if (ts.typeFlags().test(Acts::TrackStateFlag::OutlierFlag)) continue;
+            if (!ts.hasSmoothed()) continue;
+            if (!saneParams(ts.smoothed(), ts.smoothedCovariance())) continue;
+            const auto& sf = ts.referenceSurface();
+            const float z = static_cast<float>(sf.center(gctx).x());
+            const MomState m = momFrom(sf, ts.smoothed(), ts.smoothedCovariance(), z);
+            if (!mFirst.valid || z < mFirst.beamZ) {
+              mFirst = m;
+              mFront.emplace(sf.getSharedPtr(), ts.smoothed(),
+                             Acts::BoundSquareMatrix(ts.smoothedCovariance()),
+                             Acts::ParticleHypothesis::muon());
+              mFrontZ = z;
+            }
+            if (!mLast.valid || z > mLast.beamZ) mLast = m;
+          }
+          if (mLast.valid) {
+            lastHit   = mLast;
+            mtcFront  = mFront;
+            mtcFrontZ = mFrontZ;
+            if (firstHitDet == 2) firstHit = mFirst;
+          }
+        }
+
+        // AtFirstHit of a track that begins upstream of the MTC. There is no
+        // field there, so the combined refit's smoothed q/p is not a
+        // measurement (from a seed-prior start, an 84 GeV muon came out at
+        // 1.6 GeV). The momentum IS measured from the first MTC state on, so
+        // carry that state back to the first hit with the same material
+        // model the fit uses (mean Bethe + radiative loss,
+        // multiple scattering for the covariance). Single muons through the
+        // full target: the loss between the gun and the end of the MTC is
+        // 5.5 / 6.1 / 7.5 GeV at 10 / 30 / 100 GeV, which the PFA's MIP
+        // corridor estimate (3.3-3.9 GeV) under-counts by half.
+        if (mtcFront && firstHitSurf != nullptr && firstHitDet != 2) {
+          const double xFirst = firstHitSurf->center(gctx).x();
+          auto res = backPropagate(*mtcFront, *firstHitSurf);
+          if (res && res->covariance()) {
+            const auto& ep = *res;
+            debug() << "[ACTSSequentialTracker] evt=" << evtNum
+                    << " AtFirstHit back-prop: MTC front x=" << mtcFrontZ
+                    << " q/p=" << mtcFront->parameters()[Acts::eBoundQOverP]
+                    << " -> first hit x=" << xFirst
+                    << " q/p=" << ep.parameters()[Acts::eBoundQOverP] << endmsg;
+            firstHit = momFrom(*firstHitSurf, ep.parameters(), *ep.covariance(),
+                               firstHit.beamZ);
+          } else {
+            debug() << "[ACTSSequentialTracker] evt=" << evtNum
+                    << " AtFirstHit back-propagation from the MTC failed; "
+                    << "state left at the combined fit's" << endmsg;
+          }
+        }
         addMomState(firstHit, edm4hep::TrackState::AtFirstHit);
         addMomState(lastHit,  edm4hep::TrackState::AtLastHit);
       } catch (const std::exception& e) {
@@ -3316,8 +4705,67 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
       }
     };
 
-    for (const auto& g : globals)
-      writeTrack(globalOut, g.idx, g.chi2, g.ndf, g.seedX, g.seedY, g.typeMask);
+    // The line a written track gives the vertex search (PHASE 4.5): its most
+    // upstream smoothed SiTarget state. `coll`/`index` say where it was written.
+    std::vector<VtxLine> vtxLines;
+    auto addVtxLine = [&](Acts::TrackIndexType idx, double chi2, int ndf,
+                          int coll, std::size_t index) {
+      if (!m_vertexFinding.value()) return;
+      const auto t = tracks.getTrack(idx);
+      int nSiT = 0;
+      std::optional<VtxLine> line;
+      for (const auto& ts : t.trackStatesReversed()) {
+        if (!ts.typeFlags().test(Acts::TrackStateFlag::MeasurementFlag)) continue;
+        if (ts.typeFlags().test(Acts::TrackStateFlag::OutlierFlag)) continue;
+        if (!ts.hasSmoothed() || !ts.hasCalibrated()) continue;
+        std::size_t mIdx = measurements.size();
+        try {
+          mIdx = ts.getUncalibratedSourceLink().template get<SeqSourceLink>().index;
+        } catch (const std::exception&) { continue; }
+        if (mIdx >= measurements.size() || measurements[mIdx].detectorID != 0) continue;
+        ++nSiT;
+        if (!saneParams(ts.smoothed(), ts.smoothedCovariance())) continue;
+        const auto& surf = ts.referenceSurface();
+        const double x = surf.center(gctx).x();
+        if (line && x >= line->x0) continue;
+        const auto& bv  = ts.smoothed();
+        const auto& cov = ts.smoothedCovariance();
+        const Acts::Vector3 g = surf.localToGlobal(
+            gctx, Acts::Vector2(bv[Acts::eBoundLoc0], bv[Acts::eBoundLoc1]),
+            Acts::Vector3::UnitX());
+        const double phi = bv[Acts::eBoundPhi], theta = bv[Acts::eBoundTheta];
+        const Acts::Vector3 d = Acts::makeDirectionFromPhiTheta(phi, theta);
+        if (std::abs(d.x()) < 1e-3) continue;
+        // ty = tan(phi), tz = cot(theta) / cos(phi): first-order propagation.
+        const double cphi = std::cos(phi), sth = std::sin(theta);
+        VtxLine l;
+        l.x0 = x; l.y0 = g.y(); l.z0 = g.z();
+        l.ty = d.y() / d.x(); l.tz = d.z() / d.x();
+        l.varPos = 0.5 * (cov(Acts::eBoundLoc0, Acts::eBoundLoc0) +
+                          cov(Acts::eBoundLoc1, Acts::eBoundLoc1));
+        l.varTy = cov(Acts::eBoundPhi, Acts::eBoundPhi) / std::pow(cphi, 4);
+        l.varTz = cov(Acts::eBoundTheta, Acts::eBoundTheta) /
+                  (std::pow(sth, 4) * cphi * cphi);
+        line = l;
+      }
+      if (!line || nSiT < m_vtxMinHits.value()) return;
+      // A fit worse than its errors say: its errors are too small.
+      const double scale = std::max(1.0, chi2 / std::max(1, ndf));
+      line->varPos *= scale; line->varTy *= scale; line->varTz *= scale;
+      line->varPos += std::pow(m_vtxPosFloor.value(), 2);
+      line->coll = coll;
+      line->index = static_cast<int>(index);
+      vtxLines.push_back(*line);
+    };
+
+    for (const auto& g : globals) {
+      std::optional<Acts::TrackIndexType> mtcSeg;
+      for (std::size_t si : g.members)
+        if (segments[si].det == 2) mtcSeg = segments[si].idx;
+      writeTrack(globalOut, g.idx, g.chi2, g.ndf, g.seedX, g.seedY, g.typeMask,
+                 mtcSeg);
+      addVtxLine(g.idx, g.chi2, g.ndf, 3, globalOut->size() - 1);
+    }
 
     // PromoteUnspliced: a segment is eligible only if EVERY detector it could
     // have spliced through found zero segments this event -- "nothing to
@@ -3344,12 +4792,141 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
       if (m_promoteUnspliced.value() && hasNoSpliceCandidate(s.det)) {
         writeTrack(globalOut, s.idx, s.chi2, s.ndf, s.seedX, s.seedY,
                    1 << s.det);
+        addVtxLine(s.idx, s.chi2, s.ndf, 3, globalOut->size() - 1);
         ++nPromoted;
         continue;
       }
       writeTrack(localOut[s.det], s.idx, s.chi2, s.ndf, s.seedX, s.seedY,
                  1 << s.det);
+      addVtxLine(s.idx, s.chi2, s.ndf, s.det, localOut[s.det]->size() - 1);
       ++nLocal[s.det];
+    }
+
+    // =====================================================================
+    // PHASE 4.5 — vertices from the written tracks (see vtx::find)
+    // =====================================================================
+    // The windows are in layer pitches of the SiTarget as this event's
+    // measurements see it, so a geometry with other spacing needs no retune.
+    std::size_t nVertices = 0;
+    bool hitVertex = false;
+    if (m_vertexFinding.value()) {
+      std::map<int, std::pair<double, int>> layerX;   // ordinal -> (sum x, n)
+      for (const auto& m : measurements) {
+        if (m.detectorID != 0 || !m.surface) continue;
+        auto& e = layerX[m_geoSvc->layerOrdinalOf(m.surface)];
+        e.first += m.surface->center(gctx).x();
+        ++e.second;
+      }
+      std::vector<double> pitches;
+      for (auto it = layerX.begin(); it != layerX.end(); ++it) {
+        const auto nx = std::next(it);
+        if (nx == layerX.end()) break;
+        pitches.push_back((nx->second.first / nx->second.second -
+                           it->second.first / it->second.second) /
+                          (nx->first - it->first));
+      }
+      if (!pitches.empty()) {
+        std::nth_element(pitches.begin(), pitches.begin() + pitches.size() / 2,
+                         pitches.end());
+        const double pitch = std::abs(pitches[pitches.size() / 2]);
+        VtxConfig vc;
+        vc.trackChi2   = m_vtxTrackChi2.value();
+        vc.maxGap      = m_vtxMaxGapLayers.value() * pitch;
+        vc.tol         = 0.5 * pitch;
+        vc.maxVertices = m_vtxMaxVertices.value();
+        if (msgLevel(MSG::DEBUG))
+          for (const auto& l : vtxLines)
+            debug() << "[vtxline] evt=" << evtNum << " pitch=" << pitch << " x0=" << l.x0
+                    << " y0=" << l.y0 << " z0=" << l.z0 << " ty=" << l.ty << " tz=" << l.tz
+                    << " varPos=" << l.varPos << " varTy=" << l.varTy << " varTz=" << l.varTz
+                    << " coll=" << l.coll << endmsg;
+        std::vector<VtxFit> found;
+        if (vtxLines.size() >= 2) found = vtx::find(vtxLines, vc);
+
+        // The vertex from the strip hits (hitvtx::find), for the primary.
+        std::optional<VtxFit> primary;
+        std::size_t mergedTrackVertex = found.size();
+        if (m_vertexFromHits.value()) {
+          auto& V = hitVtxPlanes;
+          const auto& axis = hitVtxAxis;
+          // hitvtx::find returns (beam, view-1 coordinate, view-0 coordinate).
+          // (A view without hits leaves its axis at -1: nothing to find, not a fault.)
+          if (axis[0] >= 0 && axis[1] >= 0 && (axis[0] != 2 || axis[1] != 1))
+            warning() << "[ACTSSequentialTracker] hit vertex skipped: strip views measure "
+                      << "ACTS axes " << axis[0] << "/" << axis[1] << ", expected 2/1" << endmsg;
+          if (axis[0] == 2 && axis[1] == 1) {
+            HitVtxConfig hc;
+            hc.groupMin      = m_vtxHitGroupMin.value();
+            hc.groupWidth    = m_vtxHitGroupWidth.value();
+            hc.continueWidth = m_vtxHitContinueWidth.value();
+            hc.backWidth     = m_vtxHitGroupWidth.value();
+            hc.slopeMax      = m_seedSlopeMax.value();
+            hc.pitch         = pitch;
+            hc.back          = m_hitVtxBack;
+            const auto hv = hitvtx::find(V, hc);
+            if (msgLevel(MSG::DEBUG)) {
+              std::size_t n0 = 0, n1 = 0;
+              for (const auto& p : V[0]) n0 += p.u.size();
+              for (const auto& p : V[1]) n1 += p.u.size();
+              debug() << "[hitvtx] evt=" << evtNum << " hits=" << n0 << "/" << n1
+                      << " planes=" << V[0].size() << "/" << V[1].size();
+              if (hv) debug() << " vertex=" << hv->x() << "," << hv->y() << "," << hv->z();
+              debug() << endmsg;
+            }
+            if (hv) {
+              VtxFit f;
+              f.pos = *hv;
+              f.cov = Eigen::Matrix3d::Zero();
+              f.cov(0, 0) = m_hitVtxDepthVar;
+              f.cov(1, 1) = f.cov(2, 2) = std::pow(m_vtxHitGroupWidth.value(), 2) / 12.0;
+              // A track vertex at the same place has the better transverse
+              // position (long lever arms): take it, and its members.
+              for (std::size_t k = 0; k < found.size(); ++k) {
+                const auto& t = found[k];
+                if (std::abs(t.pos.x() - f.pos.x()) < pitch &&
+                    std::hypot(t.pos.y() - f.pos.y(), t.pos.z() - f.pos.z()) <
+                        m_vtxHitTrackMaxDr.value()) {
+                  f.pos.y() = t.pos.y(); f.pos.z() = t.pos.z();
+                  f.cov.block<2, 2>(1, 1) = t.cov.block<2, 2>(1, 1);
+                  f.chi2 = t.chi2;
+                  f.members = t.members;
+                  mergedTrackVertex = k;
+                  break;
+                }
+              }
+              primary = std::move(f);
+            }
+          }
+        }
+
+        auto writeVertex = [&](const VtxFit& f, int type) {
+          auto v = vertexOut->create();
+          v.setType(type);
+          v.setChi2(static_cast<float>(f.chi2));
+          v.setNdf(f.members.size() >= 2 ? static_cast<int>(2 * f.members.size()) - 3 : 0);
+          // ACTS global (beam, ddY, ddX) -> DD4hep (x, y, z).
+          v.setPosition(edm4hep::Vector3f{static_cast<float>(f.pos.z()),
+                                          static_cast<float>(f.pos.y()),
+                                          static_cast<float>(f.pos.x())});
+          const int dd[3] = {2, 1, 0};   // DD4hep axis -> ACTS axis
+          edm4hep::CovMatrix3f cm;
+          for (int i = 0, n = 0; i < 3; ++i)
+            for (int j = 0; j <= i; ++j, ++n)
+              cm.values[n] = static_cast<float>(f.cov(dd[i], dd[j]));
+          v.setCovMatrix(cm);
+          for (std::size_t i : f.members) {
+            v.addToParameters(static_cast<float>(vtxLines[i].coll));
+            v.addToParameters(static_cast<float>(vtxLines[i].index));
+          }
+          ++nVertices;
+        };
+        if (primary) {
+          writeVertex(*primary, 1);
+          hitVertex = true;
+        }
+        for (std::size_t k = 0; k < found.size(); ++k)
+          if (k != mergedTrackVertex) writeVertex(found[k], !primary && k == 0 ? 1 : 0);
+      }
     }
 
     info() << "[ACTSSequentialTracker] evt=" << evtNum
@@ -3362,7 +4939,8 @@ StatusCode ACTSSequentialTracker::execute(const EventContext&) const {
            << " global=" << globals.size()
            << " promoted=" << nPromoted
            << " local(SiT/SiP/MTC)=" << nLocal[0] << "/" << nLocal[1]
-           << "/" << nLocal[2] << endmsg;
+           << "/" << nLocal[2]
+           << " vertices=" << nVertices << (hitVertex ? " (hit primary)" : "") << endmsg;
 
     return StatusCode::SUCCESS;
   } catch (const std::exception& e) {
@@ -3386,6 +4964,7 @@ StatusCode ACTSSequentialTracker::finalize() {
     m_mtcHandle.reset();
     for (auto& h : m_localHandles) h.reset();
     m_globalHandle.reset();
+    m_vertexHandle.reset();
     info() << "[ACTSSequentialTracker] Done. Total events processed: "
            << m_eventCount.load() << endmsg;
     return Gaudi::Algorithm::finalize();

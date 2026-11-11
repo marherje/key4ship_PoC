@@ -32,7 +32,7 @@ bash setup_env.sh                       # ~2 min, one off
 
 It creates `.venv` on top of the key4hep python with `--system-site-packages`, so
 ROOT, numpy, scipy, pandas, matplotlib **and torch** come from the stack
-(key4hep 2026-02-01 already ships torch 2.9); only botorch, gpytorch, hydra and
+(key4hep 2026-02-01 and 2026-04-08 ship torch 2.9); only botorch, gpytorch, hydra and
 plotly are downloaded, about 170 MB. If the AFS quota cannot take that, the
 script fails with a clear message and you can put the venv elsewhere:
 

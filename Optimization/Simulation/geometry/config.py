@@ -310,10 +310,8 @@ def summarize(compact_path):
                          % ("SiDetector ocupado", used, cap, cap - used))
 
     # (label, z centre constant, full length constant); a detector whose
-    # constants are absent (e.g. the EmulsionTarget, dropped from the PoC
-    # geometry) is simply skipped.
+    # constants are absent is simply skipped.
     envelopes = [
-        ("EmulsionTarget", "EmTgt_z_position", "EmTgt_env_z", None),
         ("SiTarget",       "SiTarget_z_position", "SiTarget_dim_z", "SiTarget_NLayers"),
         ("SiPad",          "SiPad_z_position", "SiPad_dim_z", "SiPad_NLayers"),
         ("MTC40",          "MTC40_z_position", "MTC_total_length", "MTC_NLayers"),
@@ -334,15 +332,14 @@ def summarize(compact_path):
     for (na, _, hia), (nb, lob, _) in zip(spans, spans[1:]):
         if hia > lob + OVERLAP_TOL:
             errors.append(f"SOLAPE: {na} termina en {hia:.1f} y {nb} empieza en {lob:.1f}")
-    # NOTE: the default particle gun (multiplePG_base.py) sits at z = -1000 mm,
-    # intentionally *inside* SiTarget's span; EmulsionTarget legitimately sits
-    # upstream of that, so this is only a warning (printed via `lines`), not a
-    # hard error that would block writing the XML.
-    if spans and spans[0][1] <= -1000.0:
-        lines.append(f"  AVISO: el primer detector empieza en {spans[0][1]:.1f} mm "
-                     "<= -1000 mm (posicion por defecto del gun); esto es "
-                     "esperado si EmulsionTarget/SiTarget estan aguas arriba "
-                     "del gun por diseno.")
+    # The fixed layout leaves exactly SiTarget_SiPad_gap and SiPad_MTC_gap of
+    # air between the detectors; anything else means the chain in the
+    # template is broken.
+    for gap_key, (na, _, hia), (nb, lob, _) in zip(
+            ("SiTarget_SiPad_gap", "SiPad_MTC_gap"), spans, spans[1:]):
+        if gap_key in c and abs((lob - hia) - c[gap_key]) > OVERLAP_TOL:
+            errors.append(f"HUECO: {na} -> {nb} = {lob - hia:.3f} mm, "
+                          f"esperado {gap_key} = {c[gap_key]:.3f} mm")
     return lines, errors
 
 

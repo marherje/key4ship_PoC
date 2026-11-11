@@ -82,6 +82,10 @@ class SearchSpace:
             value = spec.low + u * (spec.high - spec.low)
         if spec.kind == "int":
             return int(min(spec.high, max(spec.low, round(value))))
+        if spec.step is not None:
+            k = round((value - spec.low) / spec.step)
+            # round(.., 9): 2.0 + 15 * 0.1 is 3.5000000000000004 otherwise
+            value = round(spec.low + k * spec.step, 9)
         # The endpoints matter (they are the corners the acquisition likes to
         # sit on) and floating point can push them a hair outside.
         return float(min(spec.high, max(spec.low, value)))
@@ -110,7 +114,7 @@ class SearchSpace:
     def to_unit(self, params: dict[str, Any]) -> list[float]:
         """Parameter dict -> unit cube point. Extra keys (fixed, derived) ignored.
 
-        Not an exact inverse of `to_params` for integer dimensions — it cannot
+        Not an exact inverse of `to_params` for integer or stepped dimensions — it cannot
         be, since rounding is many-to-one — but `to_params(to_unit(p)) == p`
         holds for every attainable p, which is the direction that matters
         (re-loading a trial from the store must reproduce its geometry).
@@ -132,7 +136,7 @@ class SearchSpace:
         Expected shape (OmegaConf or plain dicts):
 
             parameters:
-              SiPad_WThickness: {low: 5, high: 15}
+              SiPad_WThickness: {low: 5, high: 15, step: 0.1}
               SiPad_NLayers:    {low: 4, high: 40, kind: int}
               foo:              {low: 1e-3, high: 1, log: true}
             fixed:
@@ -149,6 +153,7 @@ class SearchSpace:
                     high=float(body["high"]),
                     kind=str(body.get("kind", "float")),
                     log=bool(body.get("log", False)),
+                    step=float(body["step"]) if body.get("step") is not None else None,
                 )
             )
         raw_fixed = dict(cfg["fixed"]) if "fixed" in cfg and cfg["fixed"] else {}

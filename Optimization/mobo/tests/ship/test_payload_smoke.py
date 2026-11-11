@@ -122,11 +122,11 @@ def test_the_analytic_metrics_match_the_hand_computed_baseline(baseline_run):
     from the compact file that ddsim actually loaded.
     """
     _evaluator, _trial, result = baseline_run
-    assert result.metrics["cost_proxy"] == pytest.approx(1413.374, abs=1e-3)
-    assert result.metrics["si_area_m2"] == pytest.approx(40.913312, abs=1e-5)
-    assert result.metrics["w_mass_kg"] == pytest.approx(1859.748, abs=1e-3)
-    assert result.metrics["n_channels"] == 3889920
-    assert result.metrics["sipad_nlayers"] == 10
+    assert result.metrics["cost_proxy"] == pytest.approx(1556.551, abs=1e-3)
+    assert result.metrics["si_area_m2"] == pytest.approx(43.809905, abs=1e-5)
+    assert result.metrics["w_mass_kg"] == pytest.approx(2422.536, abs=1e-3)
+    assert result.metrics["n_channels"] == 3982080
+    assert result.metrics["sipad_nlayers"] == 20
 
 
 def test_the_same_seed_gives_the_same_physics(baseline_run, tmp_path_factory):

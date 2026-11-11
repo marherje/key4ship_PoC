@@ -73,6 +73,12 @@ class EvaluatorConfig:
     # E_had and E_nu resolution. Off by default: it adds a few seconds per
     # 100 events and a chain without it must not look like a bad geometry.
     pfa_metrics: bool = False
+    # The SiTarget vertex from the strip hits (docs/sitarget_tracking_status.md):
+    # job4_tracking_seq runs the projective SiTarget tracking with
+    # ACTSSequentialTracker's VertexFinding + VertexFromHits, and job6_pfa takes
+    # that vertex (VertexMode 'tracker'). Off by default: it changes the
+    # tracking of every trial, and was validated on the SiTarget only.
+    sitarget_vertex: bool = False
     # Keep a trial's ROOT files after its metrics are computed. False by
     # default: they are ~37 MB per trial and pure intermediate state.
     keep_intermediate: bool = False
@@ -147,8 +153,16 @@ class SNDEvaluator(Evaluator):
                         repo / "simulation" / "run_script" / "genie_gst_to_hepmc.py",
                     )
                 ),
-                "dz_cm": float(g.get("dz_cm", 2576.0)),
-                "z_shift_m": float(g.get("z_shift_m", -25.76)),
+                # Where the variant sits relative to the SHiP target: its MTC
+                # front is placed at this FairShip z, and the GDML shift and
+                # the vertex shift back are computed per trial from the
+                # compact (payload.genie_frame). 2576.1 cm is where the MTC
+                # front has always been (key4ship z = 1 mm + 2576 cm). An
+                # explicit dz_cm / z_shift_m still overrides it.
+                "mtc_front_fairship_cm": float(g.get("mtc_front_fairship_cm", 2576.1)),
+                "dz_cm": (float(g["dz_cm"]) if g.get("dz_cm") is not None else None),
+                "z_shift_m": (float(g["z_shift_m"]) if g.get("z_shift_m") is not None
+                              else None),
                 "world_half_size_m": float(g.get("world_half_size_m", 20.0)),
             }
         self.geometry = Geometry(geo_dir=self.cfg.geometry_dir)
@@ -216,6 +230,7 @@ class SNDEvaluator(Evaluator):
                     "jobs": list(self.cfg.jobs or JOBS),
                     "track_metrics": bool(self.cfg.track_metrics),
                     "pfa_metrics": bool(self.cfg.pfa_metrics),
+                    "sitarget_vertex": bool(self.cfg.sitarget_vertex),
                     "keep_intermediate": bool(self.cfg.keep_intermediate),
                     "genie": self.genie,
                     "analysis_dir": str(self.analysis_dir),

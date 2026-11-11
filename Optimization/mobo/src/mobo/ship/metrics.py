@@ -268,6 +268,15 @@ _PFA_FLOAT_COLS = (
     "E_nu_true", "E_had_true", "p_mu_true", "p_mu_reco",
     "E_had_reco", "E_had_reco_mtc", "E_nu_reco",
 )
+# Read if present: a ShipPFA.root written before the electron-direction columns
+# existed (2026-10-23), or before the vertex / shower-direction / missing-p_T
+# ones, still gives every other metric.
+_PFA_OPT_INT_COLS = ("e_cluster_found", "vtx_source")
+_PFA_OPT_FLOAT_COLS = ("e_dtheta_mrad", "vtx_true_z", "vtx_reco_z",
+                       "shw_hits_dtheta_mrad", "ptmiss_hits", "ptmiss_true")
+# What the SiTarget-vertex metrics need (see pfa_metrics_from_columns).
+_SI_COLS = ("vtx_source", "vtx_true_z", "vtx_reco_z", "shw_hits_dtheta_mrad",
+            "ptmiss_hits", "ptmiss_true")
 
 
 def _median(xs: list[float]) -> float:
@@ -284,6 +293,14 @@ def _sigma68(xs: list[float]) -> float:
         return math.nan
     s = sorted(xs)
     return 0.5 * (s[int(0.84 * (len(s) - 1))] - s[int(0.16 * (len(s) - 1))])
+
+
+def _quantile(xs: list[float], q: float) -> float:
+    """The q quantile, with the index convention of _sigma68."""
+    if len(xs) < 3:
+        return math.nan
+    s = sorted(xs)
+    return s[int(q * (len(s) - 1))]
 
 
 def read_columns(
@@ -306,7 +323,10 @@ def read_columns(
     return cols
 
 
-def pfa_metrics_from_columns(c: dict[str, list[float]]) -> dict[str, float]:
+def pfa_metrics_from_columns(
+    c: dict[str, list[float]], zrange: tuple[float, float] | None = None,
+    fid: tuple[float, float] | None = None,
+) -> dict[str, float]:
     """The PFA metrics of one trial, from the EventPFA columns.
 
     Split from the reading so the definitions can be tested on rows written by
@@ -316,6 +336,12 @@ def pfa_metrics_from_columns(c: dict[str, list[float]]) -> dict[str, float]:
       eff_muon_id   nu_mu CC whose primary muon a MuonCandidate is / nu_mu CC
       fake_muon_nc  NC with any MuonCandidate / NC (fake_muon_nue: nu_e CC)
       res_pmu       sigma68 of (p_reco - p_true) / p_true, muon found
+      dpmu_q68      68 % quantile of |p_reco - p_true| / p_true, muon found: the
+                    distance to the truth, width and bias together (objective)
+      dtheta_e_q68  68 % quantile of the angle [mrad] between the axis of the
+                    primary electron's 3D cluster and the true electron, nu_e CC
+                    with such a cluster (objective); eff_e_cluster the fraction
+                    of nu_e CC that have one
       bias_ehad     median E_had,reco / E_had,true - 1, nu_mu CC + NC with
                     E_had,true > 50 MeV; res_ehad its sigma68
       res_enu       sigma68 of E_nu,reco / E_nu,true on nu_mu CC (bias_enu
@@ -323,6 +349,27 @@ def pfa_metrics_from_columns(c: dict[str, list[float]]) -> dict[str, float]:
       frac_leak_mtc events of that E_had sample with more than 30 % of the
                     reconstructed E_had in the MTC
       nevents_pfa   EventPFA rows
+
+    With `zrange` (the SiTarget's beam extent [mm]), on the events whose true
+    vertex lies in it -- where the tracker's hit vertex works -- and every
+    flavour (Optimization/Analysis/pfa/clustering/shower_dir_eval.py):
+
+      n_vtx_si          those events
+      vtx_found_si      fraction with a reconstructed vertex
+      vtx_frac1mm_si    fraction within 1 mm of the true vertex along the beam,
+                        failures counted (objective); vtx_frac5mm_si within 5 mm
+      vtx_dz_s68_si     sigma68 of vtx_reco_z - vtx_true_z, vertex found
+      shw_dtheta_q68_si 68 % quantile of the shower direction's angle to the
+                        true visible system [mrad], every hit but the muon's,
+                        reco vertex (objective); eff_shw_si where it is defined
+      ptmiss_s68_si     sigma68 of ptmiss_hits - ptmiss_true [GeV], events with
+                        the true muon identified or no muon at all (objective)
+
+    With `fid` (a beam range [mm], the SiTarget + SiPad for the campaigns that
+    drop the interactions in the MTC): frac_fid, the share of events whose true
+    vertex lies in it, and every metric above recomputed on those events only,
+    suffixed _fid (eff_muon_id_fid, dpmu_q68_fid, shw_dtheta_q68_fid,
+    ptmiss_s68_fid, ...).
     """
     n = len(c["is_cc"])
     numu = [i for i in range(n)
@@ -344,6 +391,14 @@ def pfa_metrics_from_columns(c: dict[str, list[float]]) -> dict[str, float]:
           if c["muon_matched"][i] == 1 and c["p_mu_true"][i] > 0
           and c["p_mu_reco"][i] > 0]
     m["res_pmu"] = _sigma68(dp)
+    m["dpmu_q68"] = _quantile([abs(x) for x in dp], 0.68)
+
+    if "e_cluster_found" in c and "e_dtheta_mrad" in c and nue:
+        dth = [c["e_dtheta_mrad"][i] for i in nue
+               if c["e_cluster_found"][i] == 1
+               and math.isfinite(c["e_dtheta_mrad"][i])]
+        m["eff_e_cluster"] = len(dth) / len(nue)
+        m["dtheta_e_q68"] = _quantile(dth, 0.68)
 
     had = [i for i in numu + nc if c["E_had_true"][i] > 0.05]
     r_had = [c["E_had_reco"][i] / c["E_had_true"][i] for i in had]
@@ -358,11 +413,67 @@ def pfa_metrics_from_columns(c: dict[str, list[float]]) -> dict[str, float]:
             for i in numu if c["E_nu_true"][i] > 0]
     m["bias_enu"] = _median(r_nu) - 1.0
     m["res_enu"] = _sigma68(r_nu)
+
+    if zrange is not None and all(k in c for k in _SI_COLS):
+        si = [i for i in range(n) if zrange[0] <= c["vtx_true_z"][i] <= zrange[1]]
+        m["frac_si"] = len(si) / n if n else math.nan
+        m.update(_vertex_region_metrics(c, si, "si"))
+        if si:
+            # The event-level metrics on the SiTarget interactions alone
+            # (eff_muon_id_si, frac_leak_mtc_si, res_ehad_si, ...): a fixed
+            # population, so a layout cannot improve them by moving
+            # interactions out of the SiTarget, and frac_leak_mtc_si is where
+            # the SiPad's containment of SiTarget showers shows up.
+            sub = {k: [v[i] for i in si] for k, v in c.items()}
+            for k, v in pfa_metrics_from_columns(sub).items():
+                m[k + "_si"] = v
+
+    if fid is not None and all(k in c for k in _SI_COLS):
+        # Only the interactions inside the fiducial region count: every metric
+        # above again on them (suffix _fid), and the vertex / shower / p_T,miss
+        # ones too.
+        idx = [i for i in range(n) if fid[0] <= c["vtx_true_z"][i] <= fid[1]]
+        m["frac_fid"] = len(idx) / n if n else math.nan
+        if idx:
+            sub = {k: [v[i] for i in idx] for k, v in c.items()}
+            for k, v in pfa_metrics_from_columns(sub).items():
+                m[k + "_fid"] = v
+            m.update(_vertex_region_metrics(sub, list(range(len(idx))), "fid"))
     return m
 
 
-def pfa_metrics(path: str) -> dict[str, float]:
-    """PFA metrics from a ShipPFA.root (job7_pfa_rntuple.py).
+def _vertex_region_metrics(c: dict[str, list[float]], idx: list[int],
+                           tag: str) -> dict[str, float]:
+    """The vertex, shower-direction and p_T,miss metrics of the events `idx`
+    (see pfa_metrics_from_columns), their names suffixed with `tag`."""
+    if not idx:
+        return {}
+    fin = math.isfinite
+    m: dict[str, float] = {"n_vtx_" + tag: float(len(idx))}
+    dz = [c["vtx_reco_z"][i] - c["vtx_true_z"][i] for i in idx
+          if c["vtx_source"][i] > 0 and fin(c["vtx_reco_z"][i])]
+    m["vtx_found_" + tag] = len(dz) / len(idx)
+    m["vtx_frac1mm_" + tag] = sum(1 for d in dz if abs(d) < 1.0) / len(idx)
+    m["vtx_frac5mm_" + tag] = sum(1 for d in dz if abs(d) < 5.0) / len(idx)
+    m["vtx_dz_s68_" + tag] = _sigma68(dz)
+    dth = [c["shw_hits_dtheta_mrad"][i] for i in idx if fin(c["shw_hits_dtheta_mrad"][i])]
+    m["eff_shw_" + tag] = len(dth) / len(idx)
+    m["shw_dtheta_q68_" + tag] = _quantile(dth, 0.68)
+    # The muon is taken out of the shower: only where it is the true one, or
+    # where there is neither a true muon nor a candidate.
+    mu_ok = [i for i in idx
+             if c["muon_matched"][i] > 0
+             or (not fin(c["p_mu_true"][i]) and c["n_muon_cand"][i] == 0)]
+    dpt = [c["ptmiss_hits"][i] - c["ptmiss_true"][i] for i in mu_ok
+           if fin(c["ptmiss_hits"][i]) and fin(c["ptmiss_true"][i])]
+    m["ptmiss_s68_" + tag] = _sigma68(dpt)
+    return m
+
+
+def pfa_metrics(path: str, zrange: tuple[float, float] | None = None,
+                fid: tuple[float, float] | None = None) -> dict[str, float]:
+    """PFA metrics from a ShipPFA.root (job7_pfa_rntuple.py); `zrange` and `fid`
+    as in pfa_metrics_from_columns.
 
     An absent file or RNTuple returns {} rather than raising, as track_metrics
     does: a chain without the PFA simply has no PFA metrics. The payload checks
@@ -376,4 +487,12 @@ def pfa_metrics(path: str) -> dict[str, float]:
         cols = read_columns(path, "EventPFA", _PFA_INT_COLS, _PFA_FLOAT_COLS)
     except Exception:  # noqa: BLE001 - an absent RNTuple is not an error here
         return {}
-    return pfa_metrics_from_columns(cols)
+    for ints, floats in ((_PFA_OPT_INT_COLS, ()), ((), _PFA_OPT_FLOAT_COLS)):
+        for name in ints + floats:
+            try:
+                cols.update(read_columns(
+                    path, "EventPFA", (name,) if ints else (),
+                    (name,) if floats else ()))
+            except Exception:  # noqa: BLE001 - an older file without it
+                continue
+    return pfa_metrics_from_columns(cols, zrange, fid)

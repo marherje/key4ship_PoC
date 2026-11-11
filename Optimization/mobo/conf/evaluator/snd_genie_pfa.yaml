@@ -41,6 +41,13 @@ track_metrics: true
 # The SND-PFA after job5: job6_pfa (hits -> clusters -> muon -> PFOs) and
 # job7_pfa_rntuple (ShipPFA.root), read by mobo.ship.metrics.pfa_metrics.
 pfa_metrics: true
+# The SiTarget vertex from the strip hits (ACTSSequentialTracker VertexFromHits,
+# PFA VertexMode 'tracker'; docs/sitarget_tracking_status.md). With it the PFA
+# also reports vtx_frac1mm_si, vtx_dz_s68_si, shw_dtheta_q68_si and ptmiss_s68_si
+# on the events that interact in the SiTarget. Off until a campaign opts in:
+# it changes every trial's SiTarget tracking. Needs the tracker and the PFA
+# installed (make install) with VertexFromHits / VertexMode 'tracker'.
+sitarget_vertex: false
 
 # The generation step. Paths are relative to the repo root; the frame
 # numbers are the key4ship <-> FairShip offset (SiPad front at -37 cm here,

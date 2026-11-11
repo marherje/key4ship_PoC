@@ -54,8 +54,8 @@ parameters:
   # front as an upper bound on what that geometry would really do.
 
   # ABSORBER THICKNESSES.
-  SiTarget_WThickness: { low: 2.0,  high: 8.0 }             # mm, baseline 3.5
-  SiPad_WThickness:    { low: 5.0,  high: 30.0 }            # mm, baseline 10
+  SiTarget_WThickness: { low: 2.0,  high: 8.0, step: 0.1 }             # mm, baseline 3.5
+  SiPad_WThickness:    { low: 5.0,  high: 30.0, step: 0.1 }            # mm, baseline 10
 
   # LAYER SPACING. Air beyond the rigid content of a layer. These are lengths
   # now, not `auto`: the detector's depth follows from its layers rather than
@@ -69,24 +69,21 @@ parameters:
   # whatever the slack is.
   SiTarget_XY_plane_gap_frac: { low: 0.0, high: 1.0 }       # baseline 1
 
-  # Separation between the two silicon detectors.
-  SiTarget_SiPad_gap:  { low: 0.002, high: 200.0 }          # mm, baseline 0.002
 
 # There is no longer a fixed envelope for either detector: dim_z = NLayers x
 # LayerThickness. What constrains the box is the LONGITUDINAL BUDGET,
 # SiDetector_total_dim_z = 2200 mm, checked on the resolved geometry by
-# config.py; a variant whose SiTarget + SiPad + separation exceeds it is
-# rejected by the dry-run gate before anything is queued. The baseline uses
-# 1684.1 mm, so there are 515.9 mm of headroom to spend.
+# config.py; a variant whose SiTarget + SiPad + their fixed 10 mm separation
+# exceeds it is
+# rejected by the dry-run gate before anything is queued.
 fixed:
   SiPad_frame_gap: 0.1
   SiTarget_module_offset: 1
-  # Unused SiPad envelope beyond its layers. 5.9 mm is what the committed
-  # baseline has (370 mm box, 22 layers of 16.55 mm = 364.1), and the layers
-  # sit centred in it, so reproducing the number is what keeps trial 0
-  # identical to the geometry the GENIE MC was generated on. Fixed rather than
-  # searched: it is dead space, not a design knob.
-  SiPad_env_slack: 5.9
+  # No SiPad envelope beyond its layers (fixed layout, 2026-10-23): every variant
+  # is SiTarget + 10 mm + SiPad + 10 mm + MTC, chained from z = 0 in the
+  # template, so the trial-0 geometry is no longer the one the ref_a GENIE
+  # sample was made on -- GENIE is generated per variant anyway.
+  SiPad_env_slack: 0
 
 objectives:
   - { name: eff_track,   direction: max, ref_from_baseline: 0.5 }
@@ -98,8 +95,8 @@ objectives:
 loop:
   # A GENIE trial is heavier than a mu_pi one: 200 neutrino interactions
   # through the full chain, and the sequential tracker is the expensive step.
-  # 60, not 20. The initial design is 2*(d+1) Sobol points and d is now 8, so
-  # 1 baseline + 18 Sobol = 19 trials are spent before the GP ever proposes
+  # 60, not 20. The initial design is 2*(d+1) Sobol points and d is 7 (8 until the
+  # SiTarget-SiPad gap was fixed, 2026-10-23), so 1 baseline + 16 Sobol = 17 trials are spent before the GP ever proposes
   # anything. At max_trials=20 that left exactly ONE qLogNEHVI trial and the
   # campaign was a Sobol scan with a rounding error attached. 100 gives ~81 BO trials, four times the
   # initial design, and ~2 h of wall clock at 4 in flight. Raising the search space

@@ -7,6 +7,7 @@
 #include "podio/ROOTWriter.h"
 #include "podio/Frame.h"
 #include "ValidationUtils.h"
+#include "SNDDigitization.h"
 
 #include <algorithm>
 #include <map>
@@ -31,6 +32,13 @@
 // to its own source, so the particle a contribution came from is
 // MCParticles[ContribParticleIDs[k] + MCParticleSourceOffsets[source_index]].
 // Parent/daughter relations are preserved, remapped through the same offsets.
+//
+// Digitize = true applies the minimal digitization of SNDDigitization.h to
+// every output hit: its summed deposit is smeared for its readout technology
+// and the hit is dropped below DigiThresholdMIP. A dropped hit leaves no
+// trace (no hit, no contributions, no entry in the parallel frame
+// parameters), so the per-contribution truth stays aligned. Contribution
+// energies keep the true Geant4 deposits; only the hit energy is digitized.
 // ---------------------------------------------------------------------------
 
 class EventOverlay : public Gaudi::Algorithm {
@@ -88,6 +96,25 @@ public:
       const auto& colsP   = m_collsSiPad.value();
       const auto& colsMTC = m_collsMTC.value();
       const int   planeOff = m_mtcPlaneOffset.value();
+      const auto& mipMeV = m_digiMipMeV.value();
+      if (m_digitize.value() && mipMeV.size() != 4) {
+        error() << "[EventOverlay] DigiMIPEnergyMeV needs 4 entries (SiTarget, "
+                   "SiPad, MTC SciFi, MTC scintillator)" << endmsg;
+        return StatusCode::FAILURE;
+      }
+      snd::digi::Params digiPar;
+      digiPar.thresholdMip = m_digiThreshold.value();
+      digiPar.siNoiseMip = m_digiSiNoise.value();
+      digiPar.scifiPePerMip = m_digiSciFiPe.value();
+      digiPar.scintPePerMip = m_digiScintPe.value();
+      long long nDigiIn[4] = {0, 0, 0, 0}, nDigiOut[4] = {0, 0, 0, 0};
+      if (m_digitize.value())
+        info() << "[EventOverlay] minimal digitization ON: threshold "
+               << digiPar.thresholdMip << " MIP, Si noise " << digiPar.siNoiseMip
+               << " MIP, SciFi " << digiPar.scifiPePerMip << " p.e./MIP, scint "
+               << digiPar.scintPePerMip << " p.e./MIP; MIP [MeV] = " << mipMeV[0]
+               << ", " << mipMeV[1] << ", " << mipMeV[2] << ", " << mipMeV[3]
+               << "; seed " << m_digiSeed.value() << endmsg;
 
       // MCParticle collection name per source; empty property => "MCParticles"
       // everywhere, which is what ddsim writes.
@@ -258,8 +285,9 @@ public:
         // Build output collections (same conventions as EventShuffler /
         // EventWindowSplitter: source_id encoded in the contribution PDG
         // field, real PDGs in a parallel frame parameter).
+        // kind: 0 SiTarget, 1 SiPad, 2 MTC SciFi, 3 MTC scintillator.
         auto buildColl =
-            [&totalContribs](const std::map<uint64_t, std::vector<ContribData>>& buf)
+            [&, ev](const std::map<uint64_t, std::vector<ContribData>>& buf, int kind)
             -> std::tuple<edm4hep::SimCalorimeterHitCollection,
                           edm4hep::CaloHitContributionCollection,
                           std::vector<int>,
@@ -271,6 +299,21 @@ public:
           std::vector<int> pdgs;
           std::vector<int> particleIDs;
           for (const auto& [cellID, vec] : buf) {
+            float totalE = 0.0f;
+            for (const auto& cd : vec) totalE += cd.energy;
+            float hitE = totalE;
+            if (m_digitize.value()) {
+              ++nDigiIn[kind];
+              const double mip = mipMeV[kind] * 1e-3;   // GeV
+              const auto tech = kind < 2 ? snd::digi::Tech::Silicon
+                                : kind == 2 ? snd::digi::Tech::SciFi
+                                            : snd::digi::Tech::Scint;
+              auto rng = snd::digi::engine(m_digiSeed.value(), ev, cellID);
+              const double eMip = snd::digi::digitize(totalE / mip, tech, digiPar, rng);
+              if (eMip < 0.0) continue;
+              hitE = static_cast<float>(eMip * mip);
+              ++nDigiOut[kind];
+            }
             auto outHit = hits.create();
             outHit.setCellID(cellID);
             outHit.setPosition({vec[0].hitX, vec[0].hitY, vec[0].hitZ});
@@ -282,7 +325,6 @@ public:
             }
             sourceIDs.push_back(hitSourceID);
 
-            float totalE = 0.0f;
             for (const auto& cd : vec) {
               auto contrib = contribs.create();
               contrib.setEnergy(cd.energy);
@@ -292,10 +334,9 @@ public:
               outHit.addToContributions(contrib);
               pdgs.push_back(cd.pdg);
               particleIDs.push_back(cd.particle_id);
-              totalE += cd.energy;
               ++totalContribs;
             }
-            outHit.setEnergy(totalE);
+            outHit.setEnergy(hitE);
           }
           return {std::move(hits), std::move(contribs),
                   std::move(sourceIDs), std::move(pdgs),
@@ -303,13 +344,13 @@ public:
         };
 
         auto [outSiTarget, outSiTargetContribs, srcSiTarget, pdgSiTarget,
-              partSiTarget] = buildColl(bufSiTarget);
+              partSiTarget] = buildColl(bufSiTarget, 0);
         auto [outSiPad, outSiPadContribs, srcSiPad, pdgSiPad,
-              partSiPad] = buildColl(bufSiPad);
+              partSiPad] = buildColl(bufSiPad, 1);
         auto [outMTCSciFi, outMTCSciFiContribs, srcMTCSciFi, pdgMTCSciFi,
-              partMTCSciFi] = buildColl(bufMTCSciFi);
+              partMTCSciFi] = buildColl(bufMTCSciFi, 2);
         auto [outMTCScint, outMTCScintContribs, srcMTCScint, pdgMTCScint,
-              partMTCScint] = buildColl(bufMTCScint);
+              partMTCScint] = buildColl(bufMTCScint, 3);
 
         // Merged MCParticles: create every particle first, then wire the
         // relations, so an index can point forward as well as backward.
@@ -383,6 +424,12 @@ public:
       }
       writer.finish();
 
+      if (m_digitize.value()) {
+        const char* names[4] = {"SiTarget", "SiPad", "MTC SciFi", "MTC scint"};
+        for (int k = 0; k < 4; ++k)
+          info() << "[EventOverlay] digitization " << names[k] << ": "
+                 << nDigiOut[k] << " / " << nDigiIn[k] << " hits kept" << endmsg;
+      }
       info() << "[EventOverlay] Events written: " << nEventsCommon
              << "  total contributions: " << totalContribs
              << "  output: " << m_outputFile.value() << endmsg;
@@ -467,6 +514,24 @@ private:
       this, "CollectionsMCParticles", {},
       "MCParticle collection name for each input file (empty = 'MCParticles' "
       "for all sources)"};
+  Gaudi::Property<bool> m_digitize{
+      this, "Digitize", false,
+      "Minimal digitization (SNDDigitization.h): smearing per technology and "
+      "a MIP threshold on every output hit"};
+  Gaudi::Property<std::vector<double>> m_digiMipMeV{
+      this, "DigiMIPEnergyMeV", {},
+      "1 MIP [MeV] of SiTarget, SiPad, MTC SciFi, MTC scintillator (the Landau "
+      "MPVs SNDCaloHitBuilder uses)"};
+  Gaudi::Property<double> m_digiThreshold{
+      this, "DigiThresholdMIP", 0.5, "Hits below this many MIPs are dropped"};
+  Gaudi::Property<double> m_digiSiNoise{
+      this, "DigiSiNoiseMIP", 0.1, "Gaussian noise of a silicon cell [MIP]"};
+  Gaudi::Property<double> m_digiSciFiPe{
+      this, "DigiSciFiPEPerMIP", 16.0, "Photoelectrons per MIP, MTC SciFi"};
+  Gaudi::Property<double> m_digiScintPe{
+      this, "DigiScintPEPerMIP", 20.0, "Photoelectrons per MIP, MTC scintillator"};
+  Gaudi::Property<int> m_digiSeed{
+      this, "DigiSeed", 20261025, "Seed of the digitization (per event and cell)"};
   Gaudi::Property<std::string> m_outMCName{
       this, "OutputCollectionMCParticles", "MCParticles",
       "Output MCParticle collection name"};

@@ -1,0 +1,2 @@
+v2::libMTCDetector_plugin.so:MTCDetector
+v2::libMTCDetector_plugin.so:segmentation_constructor__CartesianStripXStereo

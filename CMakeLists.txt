@@ -66,9 +66,11 @@ gaudi_add_module(SND_reco
     INSTALL_RPATH_USE_LINK_PATH TRUE
     BUILD_RPATH_USE_ORIGIN      TRUE
 )
-target_include_directories(SND_reco PRIVATE
-    /cvmfs/sw.hsf.org/key4hep/releases/2026-02-01/x86_64-almalinux9-gcc14.2.0-opt/acts/44.3.0-37xe73/include
-)
+# ACTS's own include directory, from the installation find_package(Acts) found
+# (<prefix>/lib64/cmake/Acts -> <prefix>/include), not a release path: the
+# install hash changes with every key4hep release.
+get_filename_component(_ACTS_PREFIX "${Acts_DIR}/../../.." ABSOLUTE)
+target_include_directories(SND_reco PRIVATE ${_ACTS_PREFIX}/include)
 
 # ── SND-PFA ──────────────────────────────────────────────────────────────────
 # Particle flow over SiTarget + SiPad + MTC (docs/snd_pfa_plan.md). Its own
@@ -81,6 +83,7 @@ gaudi_add_module(SND_pfa
     gaudi_source/pfa/SNDTruthClusterer.cpp
     gaudi_source/pfa/SNDMuonFinder.cpp
     gaudi_source/pfa/SNDHadronicClusterer.cpp
+    gaudi_source/pfa/SNDClusterOnsetFinder.cpp
     gaudi_source/pfa/SNDPFOBuilder.cpp
     gaudi_source/pfa/PFASummaryWriter.cpp
   LINK

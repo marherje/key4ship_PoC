@@ -26,7 +26,8 @@ class ParameterSpec:
 
     `kind="int"` is optimized as a continuous relaxation and rounded on the way
     back to physical units (standard BoTorch practice: the GP sees a smooth
-    space, the evaluator sees an integer).
+    space, the evaluator sees an integer). `step` does the same for a float:
+    the value is rounded to low + k * step (a thickness in 0.1 mm steps).
     """
 
     name: str
@@ -34,6 +35,7 @@ class ParameterSpec:
     high: float
     kind: str = "float"  # "float" | "int"
     log: bool = False
+    step: float | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in ("float", "int"):
@@ -50,6 +52,17 @@ class ParameterSpec:
             self.low != int(self.low) or self.high != int(self.high)
         ):
             raise ValueError(f"{self.name}: int bounds must be whole numbers")
+        if self.step is not None:
+            if self.kind != "float" or self.log:
+                raise ValueError(f"{self.name}: step needs a linear float parameter")
+            if not self.step > 0:
+                raise ValueError(f"{self.name}: step must be > 0, got {self.step}")
+            n = (self.high - self.low) / self.step
+            if abs(n - round(n)) > 1e-6:
+                raise ValueError(
+                    f"{self.name}: [{self.low}, {self.high}] is not a whole number "
+                    f"of steps of {self.step}"
+                )
 
 
 @dataclass(frozen=True)

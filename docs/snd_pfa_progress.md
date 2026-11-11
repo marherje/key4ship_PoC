@@ -31,7 +31,15 @@ fila por paso, con fecha y los números que pide el bloque **Anota** del guión.
 | 5.1 `PFASummaryWriter` | ☑ | 2026-10-15 | `gaudi_source/pfa/PFASummaryWriter.cpp` + `gaudi_jobs/genie_pipeline/job7_pfa_rntuple.py`, appended (with job6) to `genie_pipeline_seq.sh`. Reads the PFA file with its own podio reader (truth in frame parameters, column names in run metadata). `ShipPFA_pfa_ref_a.root`: **EventPFA 2000 rows** ✓, PFOs 2765, LayerClusters 749049 (`PFA_WRITE_CLUSTERS=1`). Cross-check with the 6/2 defaults: muon efficiency 689/1066 = 0.646, NC fakes 0.049, ν_e CC fakes 0.070 — muon_perf.py gives 689/1065: it classifies by the primary lepton, EventPFA by the neutrino flavour + `is_cc`, which differ on one event. Extra columns beyond the plan: `E_vis_nomu` (truth ceiling of 1.5), `E_mu_dep_true`, `E_mu_sub`, `E_had_layers`, `vtx_source`. |
 | 5.2 `pfa_metrics` + payload + test | ☑ | 2026-10-15 | `mobo.ship.metrics.pfa_metrics` (+ `pfa_metrics_from_columns`, testable without ROOT); `Optimization/Analysis/job{6_pfa,7_pfa_rntuple}.py` generated from the pipeline ones ($SND_COMPACT, $SND_OUTPUT_LEVEL, bare trial filenames); evaluator option `pfa_metrics` appends them after job5 and merges the dict (missing EventPFA → `StepFailed`, not a zero); `CONSUMED_BY` drops tracks_seq after job6 and pfa_seq after job7. New `conf/evaluator/snd_genie_pfa.yaml` + `conf/experiment/snd_genie_pfa.yaml`, copies of **`snd_genie_gen`** (GENIE generated per variant; the plan's `snd_genie` predates it) with `pfa_metrics: true` and objectives `eff_muon_id` max, `res_enu` min, `cost_proxy` min; `snd_genie*.yaml` untouched. **`tests/ship/test_pfa_metrics.py`: 3 passed** (definitions by hand, missing file, a 20-row EventPFA written with RNTupleWriter). The 22 old MOBO failures are unchanged. **Baseline dict** (`ShipPFA_pfa_ref_a.root`, 2000 events, job6 defaults): eff_muon_id 0.646, fake_muon_nc 0.049, fake_muon_nue 0.070, res_pmu 0.580, bias_ehad −0.048, res_ehad 0.381, bias_enu −0.193, res_enu 0.407, frac_leak_mtc 0.753, nevents_pfa 2000 — same as muon_perf.py / enu_perf.py. |
 | 5.3 trial local de humo | ☑ | 2026-10-15 | **First version, shared sample** (`executor=local`, 200 events): the chain works end to end in 111 s wall, the PFA adds 6.9 s (job6 3.9, job7 2.9), `metrics.json` has every PFA key, no ROOT file left behind. But it replayed `run_sim_genie.py`'s default `genie_allflavours_0_2000.hepmc` — the August sample with the misplaced flux — and gave bias_ehad +0.30, res_ehad 0.96. On `genie_pfa_ref_a.hepmc` the same trial gave eff_muon_id 0.670, fake_muon_nc 0.061, res_pmu 0.552, bias_ehad −0.013, res_ehad 0.378, bias_enu −0.167, res_enu 0.406 — the 2000-event reference within statistics. **The user pointed out the MOBO generates GENIE per variant**: `snd_genie_pfa` was rebuilt on `snd_genie_gen` (the temporary `hepmc` evaluator option was removed again) and its smoke trial ran on HTCondor (`executor=htcondor_genie`, 6 GB slot; driver local under `nice -n 19 timeout 6h`, run_dir on AFS, trials on EOS `.../snd_pfa/scratch/mobo_smoke_pfa_gen/`): **COMPLETED, 298 s wall** for 100 generated interactions (GENIE + ddsim 68 s, job6 6.7 s, job7 4.9 s). eff_muon_id 0.622, fake_muon_nc 0.034, fake_muon_nue 0.0, res_pmu 0.501, bias_ehad −0.073, res_ehad 0.487, bias_enu −0.315, res_enu 0.334, frac_leak_mtc 0.716, eff_track 0.49, n_int_per_1e18pot 85901 — consistent with the reference within the statistics of ~45 ν_μ CC (a campaign wants more than 100 interactions per trial for these objectives). |
-| 6 EM (si se pide) | ☐ | | |
+| 4.3b cone linking as an option (user, 2026-10-21) | ☑ | 2026-10-21 | `SNDConeLinking.h` (CyberPFA LongiConeLinking), `SNDHadronicClusterer.Algorithm=cone` (`PFA_HADRONIC_ALGORITHM=cone`); vertex code moved to `SNDClusterVertex.h`, shared with `SNDPFOBuilder` (PFASummary identical on 2000 events). Same events as CLUE3D: purity 0.73 vs 0.69, completeness 0.57 vs 0.83 (62 vs 19 clusters/event), E_had = layer sum with SeedMIP 0. See "Phase 4.3b". |
+| 6.1 truth prototype (ClusterOnset / ShowerVariables) | ☑ | 2026-10-21 | Guns (e-, gamma, pi+, mu-, p, e- at 30 mrad) + GENIE. See "Phase 6". |
+| 6.2–6.3 geometry helpers; CLUE3D dc in R_M,eff | ☑ | 2026-10-21 | R_M,eff 28.3 / 14.4 / 22.3 mm. dc = (1, 1, 1.8) R_M,eff: 5 GeV e- 22 → 7 clusters, completeness 0.71 → 0.92; GENIE purity/completeness 0.686/0.825 → 0.681/0.838, E_nu unchanged. |
+| 6.4 `SNDShowerShape.h` | ☑ | 2026-10-22 | 20 variables on HadronicClusters [9..]; per-view axis 38 mrad/projection at 5 GeV (was ~2x worse). PFASummary identical on 2000 GENIE events except the 3D counters; job6 24 s. |
+| 6.5 `SNDClusterOnsetFinder` + `Clusters3D` RNTuple | ☑ | 2026-10-22 | 18 variables + class. GENIE AUCs below. |
+| 6.6 second geometry (t00184) | ☑ | 2026-10-22 | Guns on MOBO trial t00184 (SiTarget 47 x 8 mm W, slack 15 mm; SiPad 30 mm W), no parameter changed: R_M,eff follows (29.2 / 10.9 mm), AUC e vs pi 0.93 (0.94 baseline), pi vs mu 0.99, p vs pi 0.97. Exposed two onset rules that were not geometry-agnostic (environment window in layers, "detached" one layer away) — fixed: EnvDepthX0, and detached needs an empty layer in between. See "Phase 6", second geometry. |
+| 6.8 clustering comparison (rounds 1-2) | ☑ | 2026-10-24 | Six `SNDHadronicClusterer` algorithms: cluemod (default), cybercluster (cone + AxisMerging), k4clue (official k4CLUE, three workarounds for 01-00-09, all fixed upstream in 01-01-00), arbor (window in X0), arborhits (`SNDArborHits.h`, trees per view on hits, root/trunk to ClusterOnset), truth (ceiling). 36-configuration scan and a zone study (guns in the middle, 20 and 10 layers before the end of the SiTarget, two geometries, fixed layout). CLUEMod best F1 0.75 (ceiling 0.81) and e direction 110 mrad (ceiling 76); weak on pions. ArborHits e/gamma AUC 0.85 on baseline guns. Full write-up: Claude Doc "3D Clustering in the SND". |
+| A fixed MOBO layout (user, 2026-10-23) | ☑ | 2026-10-23 | SiTarget + 10 mm + SiPad (no slack) + 10 mm + MTC from z = 0; `SiTarget_SiPad_gap` out of the search space (7-D); GENIE frame per trial (MTC front at FairShip 2576.1 cm); z audit; origin-shift invariance checked statistically (39 comparisons, max pull 2.6). |
+| B objectives dpmu_q68, dtheta_e_q68 (user) | ☑ | 2026-10-23 | 5 objectives in snd_genie_pfa.yaml; writer columns e_cluster_found / e_dtheta_mrad; tests pass. ref_a: 0.38, 110 mrad. Open: nevents per trial (100) gives ~20 nu_e CC. |
 | Cierre: `docs/informe_pfa_<fecha>.md` | ☑ | 2026-10-15 | `docs/informe_pfa_2026-10-15.md`. End-to-end on `pfa_ref_a` with today's defaults (`final_*_ref_a.txt` on EOS): check_truth OK, check_qop OK, muon_perf 0.647 / NC 0.049 / ν_e 0.069, enu_perf bias_ehad −0.048, bias_enu −0.193 (FAIL, as known). |
 
 ## Fase 4.2 — tablas (2026-10-13, `pfa_ref_a`, 2000 ev)
@@ -527,3 +535,85 @@ Files: `.../snd_pfa/genie/pfa_pfa_ref_a_{uncst,loosest,exit*}.root`, `muon_perf_
 - ~~Criterio de momento del muón (paso 0.3)~~ — **resuelto 2026-09-22**: rango como
   medida principal en la Fase 3, curvatura para carga y muones que escapan. El guión
   (§7, paso 3.2) está actualizado.
+
+## Phase 4.3b — cone linking vs CLUE3D (2026-10-21, e11 tracks, 2000 GENIE events)
+
+| | CLUE3D | cone, SeedMIP 0 | cone, SeedMIP 5 |
+|---|---|---|---|
+| 3D clusters / event (mean / median) | 19 / 5 | 62 / 32 | 27 / 14 |
+| points left out | 13.6 % | 0 % | 29.7 % |
+| purity (E-weighted) | 0.686 | 0.732 | 0.718 |
+| completeness (non-muon) | 0.825 | 0.566 | 0.572 |
+| axis within 30 / 100 / 300 mm of vertex | 0.25 / 0.51 / 0.87 | 0.35 / 0.72 / 0.95 | 0.35 / 0.72 / 0.96 |
+| E_had/true NC | 0.852 | 0.910 | 0.779 |
+| E_nu/true numu CC / nue CC | 0.771 / 0.950 | 0.806 / 0.975 | 0.728 / 0.936 |
+
+The cone with SeedMIP 0 keeps every point, so its E_had is the layer sum; its purity gain
+comes with a much larger fragmentation. Neither separates particles clearly better. Scripts:
+`/eos/.../snd_pfa/scripts/cone_compare.py`, `cone_compare_e11.txt`.
+
+## Phase 6 — ClusterOnset and ShowerVariables (2026-10-21/22)
+
+**Truth prototype (step 6.1), AUC of the best variables:**
+
+| separation | guns | GENIE | best variables |
+|---|---|---|---|
+| EM (e, gamma) vs hadronic (pi) | 0.90–0.98 | 0.83–0.89 | e_over_nhit, fractal_dimension, gap / impact parameter to the vertex; rms/R90 in the MTC |
+| MIP (mu) vs shower | 0.99 | — | shower_length_X0, mip_likeness |
+| p vs pi | 0.79 | — | transverse RMS, fractal dimension |
+| e vs gamma | 0.74–0.77 | 0.65–0.69 | depth only (frac_E_X0_0_2, zbary) |
+| charged vs neutral hadron | — | 0.56–0.58 | none |
+
+- **e vs gamma does not work from the first-plane dE/dx**: 1 X0 of tungsten precedes every
+  SiTarget plane (3 X0 per SiPad layer, ~3 X0 per MTC layer), so the electron has showered
+  when first sampled (median 3.5–4.6 MIP against 4.2–5.5 for photons). Half the nu_e CC
+  electrons start in the MTC.
+- **EM direction**: per-view hit fit 68 / 38 / 18 mrad per projection at 2 / 5 / 20 GeV; even
+  the true start point joined to the core barycentre gives 31 / 18 / 7 mrad. LDM-grade
+  angles (a few mrad at a few GeV) need sampling before the first X0 — a detector-design
+  question for the MOBO, not a reconstruction parameter.
+- **Charged vs neutral hadron** needs the hadron's track before it showers; the sequential
+  tracker produces few such segments (0.15 SiTarget, 0.2 SiPad, 0.035 MTC tracks per event
+  against 1.0 GlobalTracks), so `track_dist_RM` rarely fires yet.
+- **Fragmentation**: with dc in mm, CLUE3D split a 5 GeV electron into 22 clusters (dc 10 mm
+  against an effective R_M of 28 mm); fixed by step 6.3.
+
+**Gaudi implementation on GENIE (2000 events, 5218 clusters with purity > 0.7, E > 0.5 GeV):**
+
+| | none | populated | isolated | traversed | detached |
+|---|---|---|---|---|---|
+| e (nu_e CC lepton) | 0.08 | 0.21 | 0.42 | 0.13 | 0.15 |
+| gamma / pi0 | 0.22 | 0.13 | 0.42 | 0.09 | 0.15 |
+| charged hadrons | 0.73 | 0.02 | 0.03 | 0.19 | 0.04 |
+| neutral hadrons | 0.74 | 0.02 | 0.03 | 0.14 | 0.08 |
+| muons | 0.92 | 0.00 | 0.00 | 0.07 | 0.00 |
+
+e vs charged hadron 0.89 (fractal_dimension), 0.83 (gap_lambda); gamma vs neutral hadron
+0.82 (gap_lambda); e vs gamma 0.69; charged vs neutral 0.58. Guns, leading cluster: mu
+"none" 87 %, pi+ "traversed" 81 %, e- starting in the MTC "isolated" 88 %. Scripts and outputs:
+`/eos/.../snd_pfa/scripts/onset_eval.py` (+ `onset_eval_genie_v1.txt`), `cluster_descr_*`,
+`axis_proto*.py`, `dcscan_*`; samples in `/eos/.../snd_pfa/scratch/{descr_guns,dcscan,onset}/`.
+
+Class meanings, in order of precedence: **none** no onset (no two consecutive dense layers:
+MIP-like); **detached** no stem, no track, start >= DetachedGapX0 from the vertex with an empty
+layer in between (neutral particles); **traversed** a stem of >= 2 layers or a track ending at
+the start (charged hadrons, an electron seen before it showers); **populated** other clusters'
+energy >= 0.2 GeV within 3 R_M and +-3 X0 of the start, or another shower with an onset starting
+nearby; **isolated** none of these (an LDM / nu-e recoil, a lone gun particle). Final GENIE
+numbers: `onset_eval_genie_v2.txt`.
+
+**Second geometry (t00184 vs baseline, same guns, leading cluster, after the fixes):**
+
+| | baseline | t00184 |
+|---|---|---|
+| R_M,eff SiTarget / SiPad | 28.3 / 14.4 mm | 29.2 / 10.9 mm |
+| AUC e vs pi / pi vs mu / p vs pi | 0.94 / 0.99 / 0.97 | 0.93 / 0.99 / 0.97 |
+| AUC e vs gamma | 0.66 | 0.60 |
+| e- 5 GeV direction, sigma68 per projection | 38 mrad | 51 mrad |
+| e- / gamma isolated, populated | 0.75–0.83, 0.06–0.10 | 0.68–0.77, 0.19–0.23 |
+| pi+ traversed | 0.81 | 0.67 |
+
+e vs gamma and the direction get worse with 2.3 X0 per layer: that is the sampling, the
+physics the MOBO should see. `geo_compare.py`, `geo_compare_v2.txt`; variant in
+`/eos/.../snd_pfa/scratch/variant_t00184/`.
+

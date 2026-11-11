@@ -108,3 +108,38 @@ def test_from_config():
     assert space.fixed == {"gap": 0.1}
     assert [s.kind for s in space.specs] == ["float", "int", "float"]
     assert [s.log for s in space.specs] == [False, False, True]
+
+
+def test_stepped_floats_land_on_the_grid():
+    spec = ParameterSpec("SiTarget_WThickness", 2.0, 8.0, step=0.1)
+    space = SearchSpace([spec])
+    rng = random.Random(3)
+    for _ in range(500):
+        v = space.to_params([rng.random()])["SiTarget_WThickness"]
+        assert 2.0 <= v <= 8.0
+        k = (v - 2.0) / 0.1
+        assert abs(k - round(k)) < 1e-9
+        assert v == round(v, 9)
+        # re-loading a trial reproduces its value
+        assert space.to_params(space.to_unit({"SiTarget_WThickness": v}))["SiTarget_WThickness"] == v
+    assert space.to_params([0.0])["SiTarget_WThickness"] == 2.0
+    assert space.to_params([1.0])["SiTarget_WThickness"] == 8.0
+
+
+def test_bad_steps_are_rejected():
+    with pytest.raises(ValueError):
+        ParameterSpec("a", 0.0, 1.0, step=0.3)          # not a whole number of steps
+    with pytest.raises(ValueError):
+        ParameterSpec("a", 0.0, 1.0, step=0.0)
+    with pytest.raises(ValueError):
+        ParameterSpec("a", 1.0, 10.0, log=True, step=0.1)
+    with pytest.raises(ValueError):
+        ParameterSpec("a", 1.0, 10.0, kind="int", step=1.0)
+
+
+def test_from_config_reads_step():
+    space = SearchSpace.from_config(
+        {"parameters": {"w": {"low": 5.0, "high": 30.0, "step": 0.1}}}
+    )
+    assert space.specs[0].step == 0.1
+    assert space.to_params([0.5137])["w"] == 17.8

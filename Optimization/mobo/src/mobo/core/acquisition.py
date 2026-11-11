@@ -17,6 +17,7 @@ import torch
 from botorch.acquisition.multi_objective.logei import (
     qLogNoisyExpectedHypervolumeImprovement,
 )
+from botorch.acquisition.multi_objective.utils import get_default_partitioning_alpha
 from botorch.models.model import Model
 from botorch.optim import optimize_acqf
 from botorch.sampling.normal import SobolQMCNormalSampler
@@ -69,6 +70,11 @@ def propose_qlognehvi(
         sampler=sampler,
         prune_baseline=prune_baseline,
         X_pending=x_pending,
+        # The exact box decomposition of the dominated region explodes with
+        # the number of objectives: at 5 objectives and ~100 Pareto points one
+        # ask took ~10 min (snd_genie_pfa_vtx300, 2026-11-04). BoTorch's default
+        # approximation is exact (0) up to 4 objectives and 1e-3 at 5.
+        alpha=get_default_partitioning_alpha(len(ref_point)),
     )
     candidates, _ = optimize_acqf(
         acq_function=acqf,

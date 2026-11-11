@@ -2,32 +2,22 @@
 
 Two jobs.
 
-**1. Knowing what fits.** Both detectors carry their layer gap on `auto`, so
-each one's pitch is `dim_z / NLayers` and the layers come out equidistant across
-the whole envelope. That is what lets the layer counts be searched *directly*,
-as integers: a count is then bounded only by the rigid content of a layer, not
-by another quantity being optimized at the same time. It is also why there is no
-`SiTarget_spacing` parameter — a SiTarget layer *is* the W-to-W pitch, so the
-spacing was never independent of the count, and all it did on its own was decide
-how much dead air each layer carried.
+**1. Knowing what fits.** The layout is fixed (2026-10-23): every detector is
+chained from z = 0, each one's length is `NLayers x LayerThickness`, and the gaps
+inside a layer are lengths, not `auto`. What bounds a layer count is therefore
+the LONGITUDINAL BUDGET the two silicon detectors share
+(`config.BUDGET`: SiTarget_dim_z + SiPad_dim_z + SiTarget_SiPad_gap <=
+SiDetector_total_dim_z), and a count is bounded by the other detector's length
+at the point asked for. Every search parameter is a template constant, passed
+straight through; the one derived budget -- where the Y plane sits in the air of
+a SiTarget layer -- is a fraction in the template itself
+(`SiTarget_XY_plane_gap_frac`), so this module never has to know its formula.
 
-There is no reparametrization left to do here. Every search parameter is a
-template constant, passed straight through. The one quantity whose budget really
-is derived — where the Y plane sits in the air a layer has left once the pitch is
-fixed — is a fraction *in the template itself*
-(`SiTarget_XY_plane_gap_frac`, 0 against the X plane, 1 against the next
-absorber), so the interpolation happens where the budget is defined and this
-module never has to know the formula. That also retired `_length_within`: a
-fraction is written to the XML at full precision and turned into a length by the
-template, so there is no longer a length rendered at six significant digits that
-can round *up* past the maximum it is about to be checked against.
-
-**2. Not duplicating the template.** The `*_max` are computed by rendering the
-template with a probe value and resolving its `<define>` block with the very
-parser the rest of the project uses — not by copying the formulas here. A change
-to `SND_compact_template.xml` propagates on its own; only the `auto` slack rule
-(which lives in `config.resolve_auto`, not in the template) is reproduced, and
-`tests/ship/test_geometry.py` pins it against the real renderer.
+**2. Not duplicating the template.** The limits are computed from the resolved
+`<define>` block (layer thicknesses, the other detector's length) with the very
+parser the rest of the project uses, and the budget's terms are read from
+`config.BUDGET` -- not copied here. `tests/ship/test_geometry.py` pins them
+against the real renderer: N_max builds, N_max + 1 does not.
 
 `config.write_variant(..., dry_run=True)` is then the final gate: cheap, exact,
 and it costs no CPU to reject a geometry that would not have built.
@@ -65,14 +55,8 @@ def load_module(name: str, path: Path) -> Any:
     return module
 
 
-# NOTE: there is deliberately no table of derived parameters here any more.
-# `sipad_fill`, `sitarget_fill` and `xy_gap_frac` all used to live in one, each
-# mapping a unit-interval search coordinate onto a length. The first two went
-# when both layer gaps moved to `auto` (the pitch became dim_z/NLayers, so the
-# counts stopped being bounded by a quantity under optimization and could be
-# searched directly as integers); the last one went into the template, as
-# `SiTarget_XY_plane_gap_frac`. Every search parameter is now a template
-# constant and `constants_for` is a pass-through.
+# NOTE: there is deliberately no table of derived parameters here: every search
+# parameter is a template constant and `constants_for` is a pass-through.
 
 
 @dataclass(frozen=True)
@@ -124,60 +108,25 @@ class Geometry:
     def limits(self, params: dict[str, Any]) -> Limits:
         """Derived bounds for a set of *direct* parameters.
 
-        The probe zeroes `SiTarget_XY_plane_gap_frac` and puts both `auto` gaps
-        on their floor, so what comes back is the layer stripped down to its
-        rigid content — the bound must not depend on the very quantities it
-        bounds.
-
-        `SiPad_NLayers` and `SiTarget_NLayers` are *not* probed away, unlike in
-        the fill-fraction days when they were derived: they are direct search
-        parameters now, and `SiTarget_XY_plane_gap_max` legitimately depends on
-        the layer count (the pitch is `dim_z / NLayers`), so it has to be
-        resolved at the counts actually asked for.
+        Each layer count is bounded by the budget the other detector leaves at
+        the point asked for: floor((cap - gap - other detector) / layer pitch).
+        The XY gap maximum is resolved at the counts actually asked for (the
+        template defines it from the layer's air).
         """
-        constants = self.direct_constants(params)
-        probe = dict(constants, SiTarget_XY_plane_gap_frac=0)
-        auto_keys = [
-            k
-            for k in ("SiPad_layer_gap", "SiTarget_layer_gap")
-            if str(constants.get(k, "")).strip().lower() == self.config.AUTO
-        ]
-        for key in auto_keys:
-            probe[key] = self.config.AUTO_MIN
-        c = self.resolve(probe)
+        c = self.resolve(self.direct_constants(params))
+        cap_name, (target_key, pad_key, gap_key) = self.config.BUDGET
+        room = c[cap_name] - c[gap_key] + self.config.OVERLAP_TOL
+        pad_slack = c.get("SiPad_env_slack", 0.0)
 
-        def nlayers_max(gap_key: str, thick_key: str, env_key: str, max_key: str) -> int:
-            """How many layers fit, honouring `auto` when it is in play."""
-            if gap_key not in auto_keys:
-                return int(c[max_key])
-            # `auto` sizes the air slice so that N layers span dim_z exactly, so
-            # the binding constraint is not floor(dim_z/thickness) but the point
-            # where the slack itself would have to go negative:
-            #     slack = dim_z/N - rigid - AUTO_EPS >= AUTO_MIN
-            # (`rigid` is the layer without its slack; the probe injected
-            # AUTO_MIN as the gap, so take it back out.)
-            rigid = c[thick_key] - self.config.AUTO_MIN
-            budget = rigid + self.config.AUTO_EPS + self.config.AUTO_MIN
-            return int(math.floor(c[env_key] / budget)) if budget > 0 else 0
+        def fit(available: float, pitch: float) -> int:
+            return int(math.floor(available / pitch)) if pitch > 0 else 0
 
         return Limits(
             sipad_nlayers_max=max(
-                0,
-                nlayers_max(
-                    "SiPad_layer_gap",
-                    "SiPad_LayerThickness",
-                    "SiPad_dim_z",
-                    "SiPad_NLayers_max",
-                ),
+                0, fit(room - c[target_key] - pad_slack, c["SiPad_LayerThickness"])
             ),
             sitarget_nlayers_max=max(
-                0,
-                nlayers_max(
-                    "SiTarget_layer_gap",
-                    "SiTarget_LayerThickness",
-                    "SiTarget_dim_z",
-                    "SiTarget_NLayers_max",
-                ),
+                0, fit(room - c[pad_key], c["SiTarget_LayerThickness"])
             ),
             sitarget_xy_gap_max=float(c["SiTarget_XY_plane_gap_max"]),
         )
@@ -212,10 +161,9 @@ class Geometry:
     def baseline_params(self) -> dict[str, Any]:
         """The template's own design, expressed in search-space coordinates.
 
-        Now the identity. The layer counts are search parameters themselves
-        (`SearchSpace` rounds them back to the same integers) and the XY gap
-        fraction is one too, so there is nothing left to invert — which is the
-        strongest form the "trial 0 reproduces the baseline" claim can take.
+        The identity: every search parameter is a template constant, so there
+        is nothing to invert -- the strongest form the "trial 0 reproduces the
+        baseline" claim can take.
         """
         return dict(self.base_constants)
 

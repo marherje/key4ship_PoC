@@ -15,6 +15,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -288,6 +289,107 @@ inline double scanMeV(TGeoManager* mgr, double z0mm, double z1mm,
     if (mgr->IsOutside()) break;
   }
   return total;
+}
+
+// Moliere radius of one material [mm], from the PDG approximations
+// R_M = 21.2 MeV X0 / E_c and E_c = 610 MeV / (Z + 1.24) (solids). TGeo gives
+// a mixture its effective Z, which is what the approximation wants.
+inline double moliereMm(const TGeoMaterial* mat) {
+  const double x0 = mat->GetRadLen() * 10.0;          // cm -> mm
+  const double ec = 610.0 / (mat->GetZ() + 1.24);     // MeV
+  return 21.2 * x0 / ec;
+}
+
+// Effective Moliere radius of everything between two z positions along the
+// beam axis [mm]: the transverse scale of a shower developing in a stack of
+// absorber, sensors and gaps. For layers of thickness t_i, 1/R_M,eff =
+// sum(t_i / R_M,i) / sum(t_i) (PDG, mixtures of absorbers), so the gaps --
+// whose R_M is effectively infinite -- spread the shower out: 3.5 mm of W
+// every 11 mm gives ~28 mm against tungsten's own 9.3. It is computed, not
+// quoted, because the MOBO search changes exactly those thicknesses.
+inline double scanMoliereMm(TGeoManager* mgr, double z0mm, double z1mm) {
+  if (!mgr || z1mm <= z0mm) return 0.0;
+  double inv = 0.0;
+  constexpr double kNudge = 1e-7;
+  double z = z0mm / 10.0 + kNudge;
+  const double zEnd = z1mm / 10.0;
+  mgr->InitTrack(0.0, 0.0, z, 0.0, 0.0, 1.0);
+  int guard = 0;
+  while (z < zEnd - 1e-9 && ++guard < 100000) {
+    TGeoNode* node = mgr->GetCurrentNode();
+    const TGeoMaterial* mat =
+        (node && node->GetVolume()) ? node->GetVolume()->GetMaterial() : nullptr;
+    mgr->FindNextBoundary();
+    double step = mgr->GetStep();
+    if (step > zEnd - z) step = zEnd - z;
+    if (step <= kNudge) {
+      z += kNudge;
+      mgr->SetCurrentPoint(0.0, 0.0, z);
+      mgr->FindNode();
+      continue;
+    }
+    if (mat && mat->GetRadLen() > 0.0) inv += step * 10.0 / moliereMm(mat);
+    mgr->Step();
+    z += step;
+    if (mgr->IsOutside()) break;
+  }
+  return inv > 0.0 ? (z1mm - z0mm) / inv : 0.0;
+}
+
+// Radiation and interaction lengths between two z positions along the beam
+// axis: (X0, lambda_I), counted in units of each material's own lengths. A
+// shower's depth in X0 or lambda means the same thing in every geometry,
+// which a depth in mm or in layers does not.
+inline std::pair<double, double> scanX0LambdaI(TGeoManager* mgr, double z0mm,
+                                               double z1mm) {
+  if (!mgr || z1mm <= z0mm) return {0.0, 0.0};
+  double x0 = 0.0, lam = 0.0;
+  constexpr double kNudge = 1e-7;
+  double z = z0mm / 10.0 + kNudge;
+  const double zEnd = z1mm / 10.0;
+  mgr->InitTrack(0.0, 0.0, z, 0.0, 0.0, 1.0);
+  int guard = 0;
+  while (z < zEnd - 1e-9 && ++guard < 100000) {
+    TGeoNode* node = mgr->GetCurrentNode();
+    const TGeoMaterial* mat =
+        (node && node->GetVolume()) ? node->GetVolume()->GetMaterial() : nullptr;
+    mgr->FindNextBoundary();
+    double step = mgr->GetStep();
+    if (step > zEnd - z) step = zEnd - z;
+    if (step <= kNudge) {
+      z += kNudge;
+      mgr->SetCurrentPoint(0.0, 0.0, z);
+      mgr->FindNode();
+      continue;
+    }
+    if (mat) {
+      if (mat->GetRadLen() > 0.0) x0 += step / mat->GetRadLen();
+      if (mat->GetIntLen() > 0.0) lam += step / mat->GetIntLen();
+    }
+    mgr->Step();
+    z += step;
+    if (mgr->IsOutside()) break;
+  }
+  return {x0, lam};
+}
+
+// Effective Moliere radius of each detector (0 = SiTarget, 1 = SiPad,
+// 2 = MTC) over the span of its sensitive planes.
+inline std::map<int, double> detectorMoliereMm(
+    const std::vector<SensitivePlane>& planes) {
+  std::map<int, std::pair<double, double>> span;
+  for (const auto& p : planes) {
+    auto it = span.find(p.det);
+    if (it == span.end()) span[p.det] = {p.z, p.z};
+    else {
+      it->second.first = std::min(it->second.first, p.z);
+      it->second.second = std::max(it->second.second, p.z);
+    }
+  }
+  std::map<int, double> out;
+  for (const auto& [det, zz] : span)
+    out[det] = scanMoliereMm(gGeoManager, zz.first, zz.second);
+  return out;
 }
 
 // Computes the weight of every plane in `planes` (which must be sorted along

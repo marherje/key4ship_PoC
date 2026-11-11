@@ -1,0 +1,8 @@
+{"truth": {},
+ "nuclue": {},
+ "nuclue@axis": {"SNDHadronicClusterer.NuClueAxisRadiusMoliere": 3, "SNDHadronicClusterer.NuClueAxisCone": 0.3},
+ "choose": {},
+ "choose@fix": {"SNDHadronicClusterer.NuClueAxisVertexVeto": true, "SNDHadronicClusterer.ChooseEMStartLayers": 2},
+ "cluemod": {"SNDHadronicClusterer.CriticalDistanceMoliere": [2.0, 2.0, 3.6]},
+ "k4clue": {"K4CLUE3D.CriticalDistance": 2.0, "K4CLUE3D.FollowerDistance": 2.0, "K4CLUE3D.MinLocalDensity": 0.04},
+ "cybercluster": {"SNDHadronicClusterer.MergeRadiusMoliere": [3.0, 3.0, 5.4], "SNDHadronicClusterer.MergeAngle": 0.6}}

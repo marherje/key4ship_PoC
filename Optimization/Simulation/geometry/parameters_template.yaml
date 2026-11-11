@@ -38,7 +38,7 @@ name: baseline           # -> variants/baseline.xml
 constants:
   # BASELINE = the committed simulation/geometry/SND_compact.xml, which is also
   # the geometry the GENIE events were generated on. Rendering this file must
-  # reproduce it: SiTarget 120 layers spanning z = -1690..-370 mm, SiPad 22
+  # reproduce it (until 2026-10-25): SiTarget 120 layers spanning z = -1690..-370 mm, SiPad 22
   # layers spanning -370..0 mm.
   #
   # Note what is NOT here any more: SiPad_dim_z and SiTarget_layer_gap. A
@@ -49,10 +49,13 @@ constants:
   SiTarget_module_offset: 1
   SiTarget_layer_slack: 4.9        # 11.00 pitch - 6.10 rigid content
   SiTarget_XY_plane_gap_frac: 1
-  SiTarget_SiPad_gap: 0.002        # 2*env_safety; 0 makes the envelopes overlap
 
-  SiPad_NLayers: 22
-  SiPad_WThickness: 10
+  # MGC baseline = the officially quoted layout (user, 2026-11-09): 10 layers of
+  # 20 mm W, as FairShip geometry/SiWCalo_config.yaml (nLayers 10, targetThickness
+  # 2.0 cm). Same total W as the previous 20 x 10 mm; pitch 26.55 mm with our
+  # 5.45 mm Si module (FairShip: 25.4 mm), MGC depth 265.5 mm.
+  SiPad_NLayers: 10          # was 20 (2026-10-25) and 22 before
+  SiPad_WThickness: 20       # was 10
   SiPad_layer_gap: 1.0
   SiPad_frame_gap: 0.1
-  SiPad_env_slack: 5.9        # 370.0 envelope - 22 x 16.55 layers
+  SiPad_env_slack: 0          # fixed layout (2026-10-23): the envelope hugs its layers

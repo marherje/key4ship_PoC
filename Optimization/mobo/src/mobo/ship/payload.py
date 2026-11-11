@@ -142,6 +142,8 @@ def simulate(spec, workdir, env, hepmc=None):
     ]
     if hepmc is not None:
         cmd += ["--hepmc", str(hepmc)]
+    if spec.get("keep_all_particles"):
+        cmd.append("--keep-all-particles")
     run_step(
         "sim",
         cmd,
@@ -231,6 +233,26 @@ def read_genie_pot(ghep_file, log_file):
     return None
 
 
+def genie_frame(spec):
+    """(dz_cm, z_shift_m) that put this variant where it belongs on the beam line.
+
+    The gsimple flux is in the FairShip frame; the key4ship frame of a variant
+    starts at its SiTarget front (fixed layout, 2026-10-23), so how far the
+    geometry has to move depends on the variant. The anchor is the MTC front,
+    which no design parameter moves: it goes to genie.mtc_front_fairship_cm,
+    and the vertices come back by the same amount. An explicit dz_cm /
+    z_shift_m in the spec overrides the computation.
+    """
+    g = spec["genie"]
+    if g.get("dz_cm") is not None and g.get("z_shift_m") is not None:
+        return float(g["dz_cm"]), float(g["z_shift_m"])
+    parse_geometry = load_module("mobo_parse_geometry", Path(spec["parse_geometry"]))
+    c = parse_geometry.SNDGeometry(spec["compact"]).constants
+    z_mtc_front_mm = c["MTC40_z_position"] - c["MTC_total_length"] / 2.0
+    dz_cm = float(g["mtc_front_fairship_cm"]) - z_mtc_front_mm / 10.0
+    return dz_cm, -dz_cm / 100.0
+
+
 def generate(spec, workdir, env):
     """GENIE on this variant's own geometry -> a HepMC file for ddsim.
 
@@ -245,6 +267,8 @@ def generate(spec, workdir, env):
     Returns (hepmc path, number of events in it, POT of the sample).
     """
     g = spec["genie"]
+    dz_cm, z_shift_m = genie_frame(spec)
+    print(f"GENIE frame: dz_cm = {dz_cm:.3f}, z_shift_m = {z_shift_m:.5f}")
     gdml = workdir / "geometry.gdml"
     gdml_shifted = workdir / "geometry_fairship.gdml"
     genie_dir = workdir / "genie"
@@ -281,7 +305,7 @@ def generate(spec, workdir, env):
             str(gdml),
             str(gdml_shifted),
             "--dz-cm",
-            str(g["dz_cm"]),
+            str(dz_cm),
         ],
         workdir,
         env,
@@ -328,7 +352,7 @@ def generate(spec, workdir, env):
             "--output",
             str(hepmc),
             "--z-shift-m",
-            str(g["z_shift_m"]),
+            str(z_shift_m),
             "--world-half-size-m",
             str(g["world_half_size_m"]),
         ],
@@ -397,6 +421,9 @@ def analyse(spec, workdir, env, sim_file):
     # job4 logs at DEBUG by default, which is right for one interactive variant
     # and unusable at the scale of an optimization run (hundreds of MB per job).
     env["SND_OUTPUT_LEVEL"] = spec.get("output_level", "INFO")
+    # Read by job4_tracking_seq.py and job6_pfa.py (the SiTarget hit vertex).
+    if spec.get("sitarget_vertex"):
+        env["SND_SITARGET_VERTEX"] = "1"
 
     analysis_dir = Path(spec["analysis_dir"])
     jobs = list(spec.get("jobs") or ("job1_overlay", "job4_tracking", "job5_rntuple"))
@@ -460,7 +487,14 @@ def measure(spec, workdir, nevents=None):
     # PFA metrics, opt-in like the track ones. A chain that was asked for them
     # and produced none broke somewhere, and must not be scored as a geometry.
     if spec.get("pfa_metrics"):
-        pfa = metrics_mod.pfa_metrics(str(workdir / PFA_FILE))
+        # The SiTarget's beam extent, for the vertex / shower / p_T,miss metrics
+        # of the events that interact in it.
+        zsi = (constants["SiTarget_z_position"] - constants["SiTarget_dim_z"] / 2,
+               constants["SiTarget_z_position"] + constants["SiTarget_dim_z"] / 2)
+        # ... and the fiducial region, SiTarget + SiPad: the *_fid metrics drop
+        # the interactions in the MTC (and upstream).
+        zfid = (zsi[0], constants["SiPad_z_position"] + constants["SiPad_dim_z"] / 2)
+        pfa = metrics_mod.pfa_metrics(str(workdir / PFA_FILE), zsi, zfid)
         if "eff_muon_id" not in pfa:
             raise StepFailed(
                 "metrics",
@@ -534,6 +568,14 @@ def main():
         analyse(spec, workdir, env, sim_file)
         metrics = measure(spec, workdir, nevents=nevents)
         metrics.update(genie)
+        # The interaction rate in the fiducial region (SiTarget + SiPad).
+        if "n_int_per_1e18pot" in metrics and "frac_fid" in metrics:
+            metrics["n_int_fid_per_1e18pot"] = (
+                metrics["n_int_per_1e18pot"] * metrics["frac_fid"])
+        # ... and in the SiTarget alone, where the per-event *_si metrics live.
+        if "n_int_per_1e18pot" in metrics and "frac_si" in metrics:
+            metrics["n_int_si_per_1e18pot"] = (
+                metrics["n_int_per_1e18pot"] * metrics["frac_si"])
 
         finished_cpu = os.times()
         metrics["wall_time_s"] = time.time() - started_wall

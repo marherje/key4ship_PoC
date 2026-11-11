@@ -40,16 +40,21 @@ import math
 import os
 
 
-def _direction(index, n_particles, angle_deg, phi_deg):
+def _direction(index, n_particles, angle_deg, phi_deg,
+               beam_theta_mrad=0.0, beam_phi_deg=0.0):
     """Direction of primary `index` (0-based).
 
-    Particle 0 goes along +z (beam). Every other particle is emitted at the
-    configured opening angle w.r.t. +z; for more than two particles they are
-    spread uniformly in azimuth starting at phiDeg, so N-particle final
-    states work out of the box.
+    Particle 0 goes along +z (beam), or tilted by beamThetaMrad at azimuth
+    beamPhiDeg if those are set (a single gun at an angle). Every other
+    particle is emitted at the configured opening angle w.r.t. +z; for more
+    than two particles they are spread uniformly in azimuth starting at
+    phiDeg, so N-particle final states work out of the box.
     """
     if index == 0:
-        return (0.0, 0.0, 1.0)
+        t = beam_theta_mrad * 1e-3
+        p = math.radians(beam_phi_deg)
+        return (math.sin(t) * math.cos(p), math.sin(t) * math.sin(p),
+                math.cos(t))
     alpha = math.radians(angle_deg)
     n_off = max(1, n_particles - 1)
     phi = math.radians(phi_deg) + 2.0 * math.pi * (index - 1) / n_off
@@ -83,8 +88,8 @@ def configure(SIM, cfg):
     """Configure a DD4hepSimulation instance for a multiple-PG run.
 
     Required cfg keys: physicsList, numberOfEvents, particles, outputFile.
-    Optional: angleDeg (default 1.0), phiDeg (0.0), position ((1,1,-1000) mm),
-    compactFile (defaults to the repo geometry), randomSeed.
+    Optional: angleDeg (default 1.0), phiDeg (0.0), beamThetaMrad (0.0) and
+    beamPhiDeg (0.0) for particle 0, position ((1,1,-1000) mm), compactFile (defaults to the repo geometry), randomSeed.
     """
     run_script_dir = os.path.dirname(os.path.abspath(__file__))
     compact = cfg.get(
@@ -126,11 +131,13 @@ def configure(SIM, cfg):
         raise RuntimeError("cfg['particles'] must contain at least one particle")
     angle_deg = float(cfg.get("angleDeg", 1.0))
     phi_deg   = float(cfg.get("phiDeg", 0.0))
+    beam = (float(cfg.get("beamThetaMrad", 0.0)),
+            float(cfg.get("beamPhiDeg", 0.0)))
     position  = tuple(cfg.get("position", (1.0, 1.0, -1000.0)))
 
     plugins = []
     for i, (pname, energy_gev) in enumerate(particles):
-        direction = _direction(i, len(particles), angle_deg, phi_deg)
+        direction = _direction(i, len(particles), angle_deg, phi_deg, *beam)
         plugins.append(_make_gun_plugin(
             "Gun%d_%s" % (i, pname.replace("+", "plus").replace("-", "minus")),
             pname, float(energy_gev), direction, position))
@@ -142,5 +149,6 @@ def configure(SIM, cfg):
         print("[multiplePG]   %d: %-6s E=%.2f GeV dir=%s"
               % (i, pname, energy_gev,
                  tuple(round(c, 6) for c in _direction(i, len(particles),
-                                                       angle_deg, phi_deg))))
+                                                       angle_deg, phi_deg,
+                                                       *beam))))
     return SIM

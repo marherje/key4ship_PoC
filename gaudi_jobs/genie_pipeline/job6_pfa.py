@@ -11,7 +11,7 @@ import os
 from k4FWCore import ApplicationMgr, IOSvc
 from Configurables import SNDCaloHitBuilder, SNDLayerClusterer, \
                           SNDTruthClusterer, SNDMuonFinder, SNDPFOBuilder, \
-                          SNDHadronicClusterer
+                          SNDHadronicClusterer, SNDClusterOnsetFinder
 from Gaudi.Configuration import INFO
 import sys
 from pathlib import Path
@@ -55,18 +55,10 @@ builder.OutputLinkCollections = [
     "MTCScintCaloHitLinks",
 ]
 builder.ThresholdMIP = 0.5
-builder.MIPEnergyOverride = [
-    # 1 MIP = what the 10 GeV muon actually deposits (Landau most probable
-    # value), not the mean minimum-ionising loss the sampling scan computes:
-    # delta rays escape a thin layer, so the MPV is ~0.73 of the mean in
-    # 300 um of silicon and ~0.88 in the 20 mm scintillator, exactly the
-    # trend measured in phase 1.4. The MTC scintillator lands on 3.53 MeV,
-    # which the tracking report had measured independently as ~3.5 MeV/MIP.
-    "0:0:0.08432", "0:1:0.08432",   # SiTarget X, Y
-    "1:2:0.19531",                  # SiPad
-    "2:0:0.19757", "2:1:0.19757",   # MTC SciFi U, V
-    "2:2:3.53253",                  # MTC scintillator
-]
+# 1 MIP per plane = the Landau MPV of a 10 GeV muon; the same constants the
+# digitizer (job1) cuts with, from simulation/geometry/snd_digitization.py.
+import snd_digitization
+builder.MIPEnergyOverride = snd_digitization.mip_override_entries()
 builder.MTCLayersPerStation = geo.mtc_n_layers
 # The sampling weights come from the material the compact really has in front
 # of each sensitive plane, so they follow a MOBO variant's tungsten thickness
@@ -177,10 +169,104 @@ hadclu = SNDHadronicClusterer("SNDHadronicClusterer")
 hadclu.ExcludeMuonCorridor = MUON_SUBTRACTION == "corridor"
 hadclu.ClusterCollections = muon.ClusterCollections
 hadclu.CompactFile = "../../simulation/geometry/SND_compact.xml"
+# Cluster direction: each fitted slope combined with a beam prior of the
+# electrons' natural angular spread (0.07 rad per projection, the 68 % core of
+# the true nu_e CC electron slopes), weighted by the slope's own uncertainty.
+# It encodes the nu beam: PFA_AXIS_BEAM_PRIOR=0 for particle guns.
+hadclu.AxisBeamPrior = float(os.environ.get("PFA_AXIS_BEAM_PRIOR", "0.07"))
+# Algorithm=choose (classify, then choose): the EM / hadronic classifier, a
+# logistic regression on the ShowerVariables (classify_study.py, round 4).
+if os.environ.get("PFA_HADRONIC_ALGORITHM", "") == "choose":
+    import json as _json
+    _clf = _json.load(open(os.environ.get("PFA_CHOOSE_CLASSIFIER", str(
+        Path(__file__).resolve().parents[2] / "Optimization" / "Analysis" / "pfa" / "clustering"
+        / "classifier_em_hadron.json"))))
+    hadclu.ChooseVariables = _clf["variables"]
+    hadclu.ChooseMean = _clf["mean"]
+    hadclu.ChooseScale = _clf["scale"]
+    hadclu.ChooseCoef = _clf["coef"]
+    hadclu.ChooseIntercept = _clf["intercept"]
 hadclu.MTCStereoAngleDeg = geo.mtc_fiber_angle_deg
 hadclu.CriticalDistance = [10.0, 15.0, 40.0]   # SiTarget, SiPad, MTC [mm]
 hadclu.CriticalDensity = [0.02, 0.04, 0.2]     # [GeV]
+# The critical distance is set in effective Moliere radii of each detector's
+# stack (absorber and gaps, computed from the geometry: 28/14/22 mm on the
+# baseline), overriding the mm above, so it follows the MOBO variants. Scan on
+# 2026-10-21 (e-/gamma/pi+ guns + 2000 GENIE events): the mm values were
+# 0.35/1.04/1.79 R_M and split a 5 GeV electron into 22 3D clusters
+# (completeness 0.71); 1 R_M in the silicon gives 7 (0.92). The MTC keeps
+# 1.8: its showers are mostly hadronic and a smaller value loses completeness
+# in GENIE (0.73 at 0.7). GENIE purity/completeness 0.686/0.825 -> 0.681/0.838,
+# E_nu unchanged. PFA_CLUE_DC_MOLIERE="k0,k1,k2" overrides.
+hadclu.CriticalDistanceMoliere = [
+    float(k) for k in os.environ.get("PFA_CLUE_DC_MOLIERE", "1.0,1.0,1.8").split(",")]
+# PFA_HADRONIC_ALGORITHM=cone swaps CLUE3D for CyberPFA's cone linking on the
+# same layer points, to compare the two (the plan's original phase 4.3). The
+# cones open from the PFO builder's vertex, so VertexSeedMIP is the builder's.
+# PFA_HADRONIC_ALGORITHM picks the 3D clustering (2026-10-23): cluemod
+# (default, this CLUE3D), cybercluster (CyberPFA cone + AxisMerging), arbor, or
+# k4clue (the official key4hep CLUE3D, run below on the same layer points).
+hadclu.Algorithm = os.environ.get("PFA_HADRONIC_ALGORITHM", "cluemod")
+hadclu.ConeMinRadiusMoliere = [1.0, 1.0, 1.8]   # cone floor, as CLUE's dc
+hadclu.ConeAngle = float(os.environ.get("PFA_CONE_ANGLE", "0.3"))   # [rad]
+hadclu.ConeMinRadius = [10.0, 15.0, 40.0]      # SiTarget, SiPad, MTC [mm]
+hadclu.ConeMaxLayerSkip = 2
+hadclu.ConeSeedMIP = float(os.environ.get("PFA_CONE_SEED_MIP", "0.0"))
+hadclu.VertexSeedMIP = 2.0
 hadclu.OutputLevel = INFO
+
+# k4CLUE needs its input as CalorimeterHits and runs as its own algorithm: a
+# first SNDHadronicClusterer writes the layer points (in effective Moliere
+# radii, the layer index scaled along the beam), ClueGaudiAlgorithmWrapper3D
+# clusters them with one critical distance, and hadclu reads the clusters back.
+k4clue_algs = []
+if hadclu.Algorithm == "k4clue":
+    # Configurables does not find k4CLUE's confdb in this stack; the module
+    # does exist on PYTHONPATH.
+    from k4clue.ClueGaudiAlgorithmWrapperConf import ClueGaudiAlgorithmWrapper3D
+    points = SNDHadronicClusterer("SNDClusterPoints")
+    points.Algorithm = "points"
+    points.OutputCollection = "HadronicClustersNotUsed"
+    for prop in ("ExcludeMuonCorridor", "ClusterCollections", "CompactFile",
+                 "MTCStereoAngleDeg", "CriticalDistanceMoliere"):
+        setattr(points, prop, getattr(hadclu, prop))
+    points.OutputLevel = hadclu.OutputLevel
+    points.PointHits = "SNDClusterPointHits"
+    points.EmptyHits = "SNDClusterNoHits"
+    clue = ClueGaudiAlgorithmWrapper3D("K4CLUE3D")
+    # k4CLUE 01-01-00 (key4hep 2026-04-08) takes these as strings, 01-00-09
+    # took lists.
+    for _prop, _value in (("BarrelCaloHitsCollection", points.PointHits),
+                          ("EndcapCaloHitsCollection", points.EmptyHits),
+                          ("OutputClusters", "CLUEClusters"),
+                          ("OutputClustersAsHits", "CLUEClustersAsHits")):
+        try:
+            setattr(clue, _prop, _value)
+        except Exception:
+            setattr(clue, _prop, [_value])
+    clue.CriticalDistance = float(os.environ.get("PFA_K4CLUE_DC", "1.0"))
+    clue.MinLocalDensity = float(os.environ.get("PFA_K4CLUE_RHOC", "0.04"))
+    clue.FollowerDistance = clue.CriticalDistance
+    clue.OutputLevel = hadclu.OutputLevel
+    hadclu.K4ClueClusters = "CLUEClusters"
+    k4clue_algs = [points, clue]
+
+# How each 3D cluster starts (ClusterOnset): onset, stem, depth from the
+# vertex, surroundings and the nearest track ending in front of it, in X0 /
+# lambda_I / effective Moliere radii from the geometry. One ClusterOnsets entry
+# per HadronicClusters entry; nothing downstream depends on it yet.
+onset = SNDClusterOnsetFinder("SNDClusterOnsetFinder")
+onset.ClusterCollections = muon.ClusterCollections
+# Single-detector segments too: a charged hadron's track ends where it
+# showers. On GENIE ref_a there are few of them (0.15 SiTarget, 0.2 SiPad,
+# 0.035 MTC per event, 2026-10-22) -- the sequential tracker is built for the
+# muon -- so track_dist_RM rarely fires for hadrons yet.
+onset.TrackCollections = ["SiTargetTracks", "SiPadTracks", "MTCTracks",
+                          "GlobalTracks"]
+onset.CompactFile = "../../simulation/geometry/SND_compact.xml"
+onset.MTCStereoAngleDeg = geo.mtc_fiber_angle_deg
+onset.VertexSeedMIP = hadclu.VertexSeedMIP
+onset.OutputLevel = INFO
 
 # The event: the muon, a hadronic system made of every cluster less the
 # muon's expected deposit, the vertex and E_nu. The summary numbers go to the PFASummary
@@ -196,6 +282,7 @@ pfo.MTCStereoAngleDeg = geo.mtc_fiber_angle_deg
 pfo.EoverHECAL = 1.07546
 pfo.EoverHMTC = 1.0
 pfo.VertexMode = "clusters"
+pfo.VertexSeedMIP = hadclu.VertexSeedMIP
 pfo.MuonSubtraction = MUON_SUBTRACTION
 # E_had from the CLUE3D clusters is opt-in (PFA_HADRONIC_CLUSTERS=
 # HadronicClusters); by default it stays the phase-4.1 sum over layer
@@ -214,7 +301,7 @@ pfo.OutputLevel = INFO
 ApplicationMgr(
     EvtSel="NONE",
     EvtMax=-1,
-    TopAlg=[builder] + clusterers + [truth, muon, hadclu, pfo],
+    TopAlg=[builder] + clusterers + [truth, muon] + k4clue_algs + [hadclu, onset, pfo],
     ExtSvc=[],
     OutputLevel=INFO,
 )

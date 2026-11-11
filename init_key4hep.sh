@@ -1,1 +1,1 @@
- source /cvmfs/sw.hsf.org/key4hep/setup.sh -r 2026-02-01
+ source /cvmfs/sw.hsf.org/key4hep/setup.sh -r 2026-04-08

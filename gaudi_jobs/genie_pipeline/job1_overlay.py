@@ -33,6 +33,14 @@ overlay.OutputFile          = os.environ.get(
     "OUTPUT_FILE",
     "/eos/experiment/ship/user/marquezh/snd_pfa/genie/events_pfa_ref_a.root")
 
+# Minimal digitization (smearing per technology + 0.5 MIP cut), constants in
+# simulation/geometry/snd_digitization.py; SND_DIGITIZE=0 turns it off.
+import sys as _sys
+from pathlib import Path as _P
+_sys.path.insert(0, str(_P(__file__).resolve().parents[2] / "simulation" / "geometry"))
+import snd_digitization
+snd_digitization.configure_overlay(overlay)
+
 ApplicationMgr(
     EvtSel  = "NONE",
     EvtMax  = 1,

@@ -1,12 +1,12 @@
 # 1. Source key4hep
-source /cvmfs/sw.hsf.org/key4hep/setup.sh -r 2026-02-01
+source /cvmfs/sw.hsf.org/key4hep/setup.sh -r 2026-04-08
 
 # 2. Build plugin
 mkdir -p build && cd build
 cmake -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH" \
       -DCMAKE_INSTALL_PREFIX=../install \
       -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
-make install -j16
+make install -j2   # lxplus is shared: CLAUDE.md
 cd ..
 
 # 3. Expose plugins to DD4hep & Gaudi algorithms to python

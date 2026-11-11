@@ -1,0 +1,7 @@
+{"nuclue@ax2c1": {"SNDHadronicClusterer.NuClueDepthStepScale": 1, "SNDHadronicClusterer.NuClueAxisRadiusMoliere": 2, "SNDHadronicClusterer.NuClueAxisCone": 0.1},
+ "nuclue@ax3c2": {"SNDHadronicClusterer.NuClueDepthStepScale": 1, "SNDHadronicClusterer.NuClueAxisRadiusMoliere": 3, "SNDHadronicClusterer.NuClueAxisCone": 0.2},
+ "nuclue@ax3c3": {"SNDHadronicClusterer.NuClueDepthStepScale": 1, "SNDHadronicClusterer.NuClueAxisRadiusMoliere": 3, "SNDHadronicClusterer.NuClueAxisCone": 0.3},
+ "nuclue@ax4c2": {"SNDHadronicClusterer.NuClueDepthStepScale": 1, "SNDHadronicClusterer.NuClueAxisRadiusMoliere": 4, "SNDHadronicClusterer.NuClueAxisCone": 0.2},
+ "nuclue@ax3c2d1": {"SNDHadronicClusterer.NuClueDepthStepScale": 1, "SNDHadronicClusterer.NuClueAxisRadiusMoliere": 3, "SNDHadronicClusterer.NuClueAxisCone": 0.2, "SNDHadronicClusterer.NuClueAxisMinDepthX0": 1},
+ "nuclue@ax3c2d6": {"SNDHadronicClusterer.NuClueDepthStepScale": 1, "SNDHadronicClusterer.NuClueAxisRadiusMoliere": 3, "SNDHadronicClusterer.NuClueAxisCone": 0.2, "SNDHadronicClusterer.NuClueAxisMinDepthX0": 6},
+ "nuclue@ax3c2g1": {"SNDHadronicClusterer.NuClueAxisRadiusMoliere": 3, "SNDHadronicClusterer.NuClueAxisCone": 0.2}}

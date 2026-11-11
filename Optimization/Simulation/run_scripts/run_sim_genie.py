@@ -54,14 +54,17 @@ configure(SIM, dict(
     numberOfEvents = {nevents},
     hepmcFile      = "{hepmc}",
     compactFile    = "{compact}",
-    outputFile     = "{output}",{seed_line}
+    outputFile     = "{output}",{seed_line}{keep_line}
 ))
 '''
 
 SEED_TEMPLATE = '\n    randomSeed     = {seed},'
+# Every Geant4 particle in MCParticles, not only the primaries: a tau's decay
+# products, for instance, are otherwise folded into the tau.
+KEEP_LINE = '\n    keepAllParticles = True,'
 
 
-def write_steering(var_dir, compact, nevents, hepmc, seed=None):
+def write_steering(var_dir, compact, nevents, hepmc, seed=None, keep_all=False):
     """Render the steering for one variant -> var_dir/steering.py."""
     var_dir = Path(var_dir).resolve()
     var_dir.mkdir(parents=True, exist_ok=True)
@@ -73,11 +76,12 @@ def write_steering(var_dir, compact, nevents, hepmc, seed=None):
         hepmc=Path(hepmc).resolve(),
         compact=Path(compact).resolve(),
         output=output,
-        seed_line="" if seed is None else SEED_TEMPLATE.format(seed=int(seed))))
+        seed_line="" if seed is None else SEED_TEMPLATE.format(seed=int(seed)),
+        keep_line=KEEP_LINE if keep_all else ""))
     return steering
 
 
-def run_sim(var_dir, compact, nevents=100, hepmc=DEFAULT_HEPMC, seed=None):
+def run_sim(var_dir, compact, nevents=100, hepmc=DEFAULT_HEPMC, seed=None, keep_all=False):
     """Simulate one variant; returns the edm4hep output path."""
     if shutil.which("ddsim") is None:
         raise RuntimeError("ddsim not found -- source init_key4ship.sh first")
@@ -92,7 +96,7 @@ def run_sim(var_dir, compact, nevents=100, hepmc=DEFAULT_HEPMC, seed=None):
             "HepMC file not found: %s -- generate it with "
             "simulation/run_script/genie_gst_to_hepmc.py" % hepmc)
 
-    steering = write_steering(var_dir, compact, nevents, hepmc, seed)
+    steering = write_steering(var_dir, compact, nevents, hepmc, seed, keep_all)
     log = var_dir / "ddsim.log"
     with open(log, "w") as fh:
         subprocess.run(["ddsim", "--steeringFile", str(steering)],
@@ -111,10 +115,13 @@ def main():
                     help="GENIE HepMC primaries (shared across variants)")
     ap.add_argument("--seed", type=int, default=None,
                     help="Geant4 random seed; omit for a non-reproducible run")
+    ap.add_argument("--keep-all-particles", action="store_true",
+                    help="store every Geant4 particle in MCParticles, not only the primaries")
     args = ap.parse_args()
 
     try:
-        out = run_sim(args.var_dir, args.compact, args.events, args.hepmc, args.seed)
+        out = run_sim(args.var_dir, args.compact, args.events, args.hepmc, args.seed,
+                      args.keep_all_particles)
     except (RuntimeError, subprocess.CalledProcessError) as exc:
         print("  !! ERROR: %s" % exc)
         return 1

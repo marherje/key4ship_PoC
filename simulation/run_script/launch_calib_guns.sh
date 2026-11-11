@@ -25,16 +25,31 @@ nevents=${NEVENTS:-500}
 physlist="QGSP_BERT"
 eos_out=${CALIB_EOS_DIR:-/eos/experiment/ship/user/marquezh/snd_pfa/calib}
 
-# Vertex [mm]: 50 mm into the SiTarget (its front face is at z = -1690),
-# slightly off-axis so a particle does not ride a module boundary.
+# Vertex [mm]: 50 mm into the SiTarget, slightly off-axis so a particle does
+# not ride a module boundary. The SiTarget front is read from the compact the
+# guns are simulated in (CALIB_COMPACT, default the committed baseline, where
+# it is z = -1690) instead of being written here: the MOBO template chains the
+# detectors from z = 0, so the number is not the same in every geometry.
+geodir=$(cd "$(dirname "$0")/../geometry" && pwd)
+compact=${CALIB_COMPACT:-${geodir}/SND_compact.xml}
 pos_x=1
 pos_y=1
-pos_z=-1640
+pos_z=$(python3 - "$compact" "$geodir" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+from parse_geometry import SNDGeometry
+c = SNDGeometry(sys.argv[1]).constants
+print("%.3f" % (c["SiTarget_z_position"] - c["SiTarget_dim_z"] / 2.0 + 50.0))
+PY
+)
 
-# "particle:E_GeV[:vertex_z_mm]"
+# "particle:E_GeV[:vertex_z_mm[:theta_mrad]]"
 #
 # The optional third field moves the vertex for that point only, and adds a
-# _zNNN suffix to its label. It exists because the two calorimeters have to be
+# _zNNN suffix to its label (leave it empty to keep the default vertex). It is
+# an ABSOLUTE z of the committed baseline (200 = two layers into MTC40 there). The
+# optional fourth tilts the gun by theta_mrad at 45 deg azimuth, so both strip
+# views see the angle, and adds a _tNNN suffix. It exists because the two calorimeters have to be
 # calibrated where particles actually start: the SiTarget set below fixes the
 # electromagnetic scale, but a GENIE neutrino interacts mostly INSIDE the MTC
 # -- it holds ~6300 kg of iron against the SiTarget's ~1300 kg of tungsten --
@@ -51,6 +66,13 @@ guns=(
     # Mean muon deposit per plane vs momentum (2026-10-14): radiative losses
     # make it grow with energy, and SNDPFOBuilder subtracts the muon's mean.
     "mu-:3"   "mu-:30"  "mu-:100"
+    # Shower-start study (ClusterOnset, 2026-10-21): photons against electrons
+    # (e/gamma at the start of the shower), slow protons (heavily ionising
+    # short stem; total energies 1.2/1.5/2.5 GeV = 0.26/0.56/1.56 GeV kinetic)
+    # and forward electrons at 30 mrad, a proxy for an LDM electron recoil.
+    "gamma:1" "gamma:2" "gamma:5" "gamma:20"
+    "proton:1.2" "proton:1.5" "proton:2.5"
+    "e-:2::30" "e-:5::30"
 )
 # ==============================================================
 
@@ -62,12 +84,16 @@ local=$PWD
 steer_path="${local}/steer"
 
 for gun in "${guns[@]}"; do
-    IFS=: read -r part energy zvtx <<< "${gun}"
+    IFS=: read -r part energy zvtx theta <<< "${gun}"
     vtx_z=${zvtx:-${pos_z}}
+    theta=${theta:-0}
 
     label=calib_${part}_${energy}GeV
     if [ "${vtx_z}" != "${pos_z}" ]; then
         label=${label}_z${vtx_z}
+    fi
+    if [ "${theta}" != "0" ]; then
+        label=${label}_t${theta}
     fi
     scriptname=${label}.py
 
@@ -81,7 +107,7 @@ for gun in "${guns[@]}"; do
         [ ${match} -eq 1 ] || continue
     fi
 
-    echo "Configuring: ${part} ${energy} GeV, vertex z=${vtx_z} mm, ${nevents} events"
+    echo "Configuring: ${part} ${energy} GeV, vertex z=${vtx_z} mm, theta ${theta} mrad, ${nevents} events"
 
 cat > ${steer_path}/${scriptname} <<EOF
 import sys
@@ -90,14 +116,18 @@ sys.path.insert(0, "${local}")
 from DDSim.DD4hepSimulation import DD4hepSimulation
 from multiplePG_base import configure
 
-# One gun: multiplePG_base sends particle 0 along +z, so angleDeg is unused.
+# One gun: multiplePG_base sends particle 0 along +z, tilted by beamThetaMrad
+# if set, so angleDeg is unused.
 SIM = DD4hepSimulation()
 configure(SIM, dict(
     physicsList    = "${physlist}",
     numberOfEvents = ${nevents},
     particles      = [("${part}", ${energy})],
     angleDeg       = 0.0,
+    beamThetaMrad  = ${theta},
+    beamPhiDeg     = 45.0,
     position       = (${pos_x}, ${pos_y}, ${vtx_z}),
+    compactFile    = "${compact}",
     outputFile     = "${eos_out}/output_${label}.edm4hep.root",
 ))
 EOF

@@ -1,0 +1,12 @@
+{"truth": {},
+ "nuclue": {},
+ "nuclue@robust": {"SNDHadronicClusterer.NuClueDepthStepScale": 1},
+ "cluemod": {"SNDHadronicClusterer.CriticalDistanceMoliere": [2.0, 2.0, 3.6]},
+ "cluemod@f1": {"SNDHadronicClusterer.CriticalDistanceMoliere": [1.0, 1.0, 1.8]},
+ "k4clue": {"K4CLUE3D.CriticalDistance": 2.0, "K4CLUE3D.FollowerDistance": 2.0, "K4CLUE3D.MinLocalDensity": 0.04},
+ "cybercluster": {"SNDHadronicClusterer.MergeRadiusMoliere": [3.0, 3.0, 5.4], "SNDHadronicClusterer.MergeAngle": 0.6},
+ "cyberclustermod": {"SNDHadronicClusterer.MergeRadiusMoliere": [3.0, 3.0, 5.4], "SNDHadronicClusterer.MergeAngle": 0.6, "SNDHadronicClusterer.ConeAxisMode": 1},
+ "arbor": {"SNDHadronicClusterer.ArborDepthX0": 2.0, "SNDHadronicClusterer.ArborRadiusMoliere": [1.5, 1.5, 1.5]},
+ "arborhits": {"SNDHadronicClusterer.ArborDepthX0": 2.0, "SNDHadronicClusterer.ArborRadiusMoliere": [1.0, 1.0, 1.0]},
+ "hybrid": {"SNDHadronicClusterer.HybridEMAlgorithm": "nuclue", "SNDHadronicClusterer.HybridHadAlgorithm": "cluemod"},
+ "hybrid@strict": {"SNDHadronicClusterer.HybridEMAlgorithm": "nuclue", "SNDHadronicClusterer.HybridHadAlgorithm": "cluemod", "SNDHadronicClusterer.HybridEMRMS": 0.7, "SNDHadronicClusterer.HybridEMMinMIPPerLayer": 6.0, "SNDHadronicClusterer.HybridEMMinLayers": 5}}

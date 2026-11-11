@@ -71,6 +71,9 @@ struct Corridor {
   // fit measures q/p at the LAST hit, deep in the iron, so this is what has
   // to be added back to recover the momentum at the vertex.
   double eLossGeV = 0.0;
+  // The same, only over the layers upstream of the track's first hit: what
+  // is left to add to a momentum measured AT the first hit.
+  double eLossUpstreamGeV = 0.0;
   int    nRejectedShowerLike = 0;
 };
 
@@ -84,6 +87,12 @@ public:
   StatusCode initialize() override {
     StatusCode sc = Gaudi::Algorithm::initialize();
     if (sc.isFailure()) return sc;
+    if (m_momentumState.value() != "AtFirstHit" &&
+        m_momentumState.value() != "AtLastHit") {
+      error() << "MomentumState must be AtFirstHit or AtLastHit, got '"
+              << m_momentumState.value() << "'" << endmsg;
+      return StatusCode::FAILURE;
+    }
     m_tanStereo = std::tan(m_mtcStereoDeg.value() * M_PI / 180.0);
 
     for (const auto& c : m_trackCollections.value())
@@ -214,18 +223,38 @@ public:
       if (!isMuon) continue;
 
       // --- momentum -----------------------------------------------------
+      // AtFirstHit when the tracker wrote it: since the fit applies energy
+      // loss, ACTSSequentialTracker carries the MTC-measured momentum back
+      // to the track's first hit through its own material model (Bethe +
+      // radiative), so only the few layers in front of that hit are left to
+      // add. Older track files only have AtLastHit, deep in the iron, and
+      // then the whole corridor is added back as before -- which under-counts
+      // the real loss by about half (single muons: 3.3-3.9 GeV added against
+      // 5.5-7.5 GeV lost), since it is a MIP estimate over touched layers.
       double qOverP = 0.0, varQoP = 0.0, phi = 0.0, tanLambda = 0.0;
-      bool haveState = false;
-      for (const auto& st : track.getTrackStates()) {
-        if (st.location != edm4hep::TrackState::AtLastHit) continue;
-        qOverP = st.omega;      // q/p [1/GeV], see ACTSSequentialTracker
-        varQoP = st.getCovMatrix(edm4hep::TrackParams::omega,
-                                 edm4hep::TrackParams::omega);
-        phi = st.phi;
-        tanLambda = st.tanLambda;
-        haveState = true;
-        break;
+      bool haveState = false, atFirstHit = false;
+      for (int loc : {int(edm4hep::TrackState::AtFirstHit),
+                      int(edm4hep::TrackState::AtLastHit)}) {
+        if (loc == edm4hep::TrackState::AtFirstHit &&
+            m_momentumState.value() != "AtFirstHit")
+          continue;
+        for (const auto& st : track.getTrackStates()) {
+          if (st.location != loc) continue;
+          qOverP = st.omega;      // q/p [1/GeV], see ACTSSequentialTracker
+          varQoP = st.getCovMatrix(edm4hep::TrackParams::omega,
+                                   edm4hep::TrackParams::omega);
+          phi = st.phi;
+          tanLambda = st.tanLambda;
+          haveState = true;
+          break;
+        }
+        if (haveState) {
+          atFirstHit = (loc == edm4hep::TrackState::AtFirstHit);
+          break;
+        }
       }
+      const double eLossToAdd = atFirstHit ? corridor.eLossUpstreamGeV
+                                           : corridor.eLossGeV;
 
       // Lower bound from the iron the corridor crossed: a muon that got this
       // far cannot have had less momentum than this.
@@ -248,7 +277,7 @@ public:
       // constant: the same per-layer MIP budget that gives the sampling
       // weights gives this.
       const double pSpecAtVertex = (pSpec > 0.0)
-          ? pSpec + m_eLossScale.value() * corridor.eLossGeV : 0.0;
+          ? pSpec + m_eLossScale.value() * eLossToAdd : 0.0;
       double p = specUsable ? pSpecAtVertex : pRangeBound;
       if (specUsable && p < pRangeBound) p = pRangeBound;
       const bool useSpec = specUsable && p == pSpecAtVertex;
@@ -415,16 +444,21 @@ private:
       if (r.det == 2) mtcLayerHit[r.layer] = true;
     }
 
-    // Energy loss along the corridor: every layer it touched, once.
-    std::map<std::pair<int, int>, bool> layersTouched;
+    // Energy loss along the corridor: every layer it touched, once, and
+    // separately the layers in front of the track's first fitted state.
+    std::map<std::pair<int, int>, double> layersTouched;   // -> plane z
     for (const auto& cl : c.clusters) {
       const auto sp = cl.getShapeParameters();
       if (sp.empty()) continue;
-      layersTouched[{cl.getType() / 10, static_cast<int>(sp[0])}] = true;
+      const double zPlane = (sp.size() > 3) ? sp[3] : cl.getPosition().z;
+      layersTouched[{cl.getType() / 10, static_cast<int>(sp[0])}] = zPlane;
     }
-    for (const auto& [key, _] : layersTouched) {
+    const double zFirst = path.front().beamZ;
+    for (const auto& [key, zPlane] : layersTouched) {
       auto it = m_eLossMeVByLayer.find(key);
-      if (it != m_eLossMeVByLayer.end()) c.eLossGeV += it->second / 1000.0;
+      if (it == m_eLossMeVByLayer.end()) continue;
+      c.eLossGeV += it->second / 1000.0;
+      if (zPlane < zFirst - 1.0) c.eLossUpstreamGeV += it->second / 1000.0;
     }
 
     if (!mtcLayerHit.empty()) {
@@ -537,6 +571,13 @@ private:
   std::unique_ptr<DataHandle<edm4hep::ClusterCollection>> m_outCorridor;
   std::unique_ptr<DataHandle<edm4hep::ParticleIDCollection>> m_outPID;
 
+  // A string, not a bool: k4run command-line overrides cannot set a bool to
+  // false, and comparing the two is the point of having the option.
+  Gaudi::Property<std::string> m_momentumState{
+      this, "MomentumState", "AtFirstHit",
+      "AtFirstHit: q/p from the track's AtFirstHit state when present, plus "
+      "the corridor loss upstream of it. AtLastHit: q/p at the last hit plus "
+      "the whole corridor (the behaviour before the fit had energy loss)."};
   Gaudi::Property<double> m_eLossScale{
       this, "ELossScale", 1.0,
       "Scale on the ionisation loss added back to the fitted momentum. 1 is "

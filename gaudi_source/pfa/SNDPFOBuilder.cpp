@@ -9,7 +9,9 @@
 #include "edm4hep/RecoMCParticleLinkCollection.h"
 #include "edm4hep/ReconstructedParticleCollection.h"
 #include "edm4hep/TrackCollection.h"
+#include "edm4hep/VertexCollection.h"
 
+#include "SNDClusterVertex.h"
 #include "SNDMuonChoice.h"
 #include "SNDSamplingWeights.h"
 
@@ -107,12 +109,9 @@ const std::vector<std::string> kSummaryNames = {
 constexpr double kMuonMass = 0.10566;  // GeV
 
 // Vertex source codes in PFASummary: 0 = none, 1 = clusters, 2 = track.
-enum VtxSource { kNoVtx = 0, kVtxClusters = 1, kVtxTrack = 2 };
+enum VtxSource { kNoVtx = 0, kVtxClusters = 1, kVtxTrack = 2, kVtxTracker = 3 };
 
-struct Vtx {
-  bool   ok = false;
-  double x = 0.0, y = 0.0, z = 0.0;
-};
+using Vtx = snd::Vtx;
 
 // Identity of a podio object, for sets and maps. NOT (collectionID, index):
 // a collection made earlier in the same job has no collectionID until it is
@@ -137,11 +136,15 @@ public:
     StatusCode sc = Gaudi::Algorithm::initialize();
     if (sc.isFailure()) return sc;
 
-    if (m_vertexMode.value() != "clusters" && m_vertexMode.value() != "track") {
-      error() << "[SNDPFOBuilder] VertexMode must be 'clusters' or 'track', "
-                 "not '" << m_vertexMode.value() << "'" << endmsg;
+    if (m_vertexMode.value() != "clusters" && m_vertexMode.value() != "track" &&
+        m_vertexMode.value() != "tracker") {
+      error() << "[SNDPFOBuilder] VertexMode must be 'clusters', 'track' or "
+                 "'tracker', not '" << m_vertexMode.value() << "'" << endmsg;
       return StatusCode::FAILURE;
     }
+    if (m_vertexMode.value() == "tracker")
+      m_inVertices = std::make_unique<DataHandle<edm4hep::VertexCollection>>(
+          m_vertexCollection.value(), Gaudi::DataHandle::Reader, this);
 
     if (m_muonSubtraction.value() != "corridor" &&
         m_muonSubtraction.value() != "trajectory" &&
@@ -309,7 +312,10 @@ public:
     const Vtx vTrk = vertexFromTracks();
     Vtx vtx;
     int vtxSource = kNoVtx;
-    if (m_vertexMode.value() == "track" && vTrk.ok) {
+    const Vtx vTkr = m_inVertices ? vertexFromTracker() : Vtx{};
+    if (vTkr.ok) {
+      vtx = vTkr; vtxSource = kVtxTracker;
+    } else if (m_vertexMode.value() == "track" && vTrk.ok) {
       vtx = vTrk; vtxSource = kVtxTrack;
     } else if (vClu.ok) {
       vtx = vClu; vtxSource = kVtxClusters;
@@ -619,74 +625,13 @@ private:
     return (det == 0 && view == 1) || view == 2;
   }
 
-  // VertexMode "clusters": the most upstream layer holding a cluster above
-  // VertexSeedMIP, followed by activity in at least two of the three layers
-  // after it -- a single hard scatter or a noise hit has no such follow-up,
-  // an interaction does.
+  // VertexMode "clusters": see SNDClusterVertex.h, shared with the cone
+  // linking of SNDHadronicClusterer.
   template <typename CluVec>
   Vtx vertexFromClusters(const CluVec& clus) const {
-    Vtx v;
-    const int n = static_cast<int>(m_layerSeq.size());
-    std::vector<double> maxMip(n, 0.0);
-    std::vector<bool> active(n, false);
-    for (const auto& c : clus) {
-      auto it = m_layerIndex.find({c.det, c.layer});
-      if (it == m_layerIndex.end()) continue;
-      active[it->second] = true;
-      maxMip[it->second] = std::max(maxMip[it->second], c.mips);
-    }
-    int seed = -1;
-    for (int i = 0; i < n && seed < 0; ++i) {
-      if (maxMip[i] < m_vertexSeedMip.value()) continue;
-      int follow = 0;
-      for (int j = i + 1; j <= std::min(n - 1, i + 3); ++j)
-        if (active[j]) ++follow;
-      if (follow >= 2) seed = i;
-    }
-    if (seed < 0) return v;
-    const auto [det, layer] = m_layerSeq[seed].second;
-
-    // Position in the seed layer: x and y each from the most energetic
-    // cluster of a view that measures it. In the MTC, a U/V pair gives y
-    // through the stereo angle, exactly as MTCSciFiMeasConverter combines
-    // them: X = (s_U + s_V)/2, Y = (s_V - s_U)/(2 tan a).
-    const edm4hep::Cluster* best[3] = {nullptr, nullptr, nullptr};
-    double bestE[3] = {-1.0, -1.0, -1.0};
-    double zSum = 0.0, zW = 0.0;
-    for (const auto& c : clus) {
-      if (c.det != det || c.layer != layer) continue;
-      const double e = c.cluster.getEnergy();
-      if (c.view >= 0 && c.view < 3 && e > bestE[c.view]) {
-        bestE[c.view] = e;
-        best[c.view] = &c.cluster;
-      }
-      zSum += c.z; zW += 1.0;
-    }
-    v.z = zW > 0.0 ? zSum / zW : m_layerSeq[seed].first;
-    if (det == 0) {
-      if (best[0]) v.x = best[0]->getPosition().x;
-      if (best[1]) v.y = best[1]->getPosition().y;
-    } else if (det == 1) {
-      if (best[2]) { v.x = best[2]->getPosition().x; v.y = best[2]->getPosition().y; }
-    } else {
-      if (best[0] && best[1]) {
-        const double sU = best[0]->getPosition().x;
-        const double sV = best[1]->getPosition().x;
-        const double tanA = std::tan(m_mtcStereoDeg.value() * M_PI / 180.0);
-        v.x = 0.5 * (sU + sV);
-        v.y = (tanA != 0.0) ? (sV - sU) / (2.0 * tanA) : 0.0;
-      } else if (best[0] || best[1]) {
-        v.x = (best[0] ? best[0] : best[1])->getPosition().x;
-      }
-      // The scintillator measures y directly, if coarsely (50 mm cells);
-      // prefer it to a stereo y from a single unpaired view.
-      if (best[2] && !(best[0] && best[1])) {
-        v.y = best[2]->getPosition().y;
-        if (!best[0] && !best[1]) v.x = best[2]->getPosition().x;
-      }
-    }
-    v.ok = true;
-    return v;
+    return snd::vertexFromClusters(
+        clus, m_layerSeq, m_layerIndex, m_vertexSeedMip.value(),
+        std::tan(m_mtcStereoDeg.value() * M_PI / 180.0));
   }
 
   // MuonSubtraction "trajectory". The path is the muon track's fitted states
@@ -845,6 +790,23 @@ private:
     return v;
   }
 
+  // VertexMode "tracker": ACTSSequentialTracker's primary (type 1) in its
+  // SiTargetVertices, already in DD4hep coordinates. Absent when the
+  // interaction is downstream of the SiTarget; the clusters take over then.
+  Vtx vertexFromTracker() const {
+    Vtx v;
+    const auto* coll = m_inVertices->get();
+    if (!coll) return v;
+    for (const auto& pv : *coll) {
+      if (pv.getType() != 1) continue;
+      const auto& p = pv.getPosition();
+      v.x = p.x; v.y = p.y; v.z = p.z;
+      v.ok = true;
+      break;
+    }
+    return v;
+  }
+
   // MC particle that deposited most of a set of layer clusters' energy, and
   // its share: the truth clusters already hold, for every reco hit, the particle
   // that dominates it (SNDTruthClusterer, shapeParameters[0]).
@@ -911,8 +873,13 @@ private:
       "Compact for the layer sequence; only read if no geometry is loaded"};
   Gaudi::Property<std::string> m_vertexMode{
       this, "VertexMode", "clusters",
-      "'clusters' (first layer with a seed and follow-up activity) or "
-      "'track' (first SiTarget track state, falling back to clusters)"};
+      "'clusters' (first layer with a seed and follow-up activity), "
+      "'track' (first SiTarget track state, falling back to clusters) or "
+      "'tracker' (the tracker's primary vertex in VertexCollection, falling "
+      "back to clusters)"};
+  Gaudi::Property<std::string> m_vertexCollection{
+      this, "VertexCollection", "SiTargetVertices",
+      "VertexMode 'tracker': ACTSSequentialTracker's vertices (OutputVertices)"};
   Gaudi::Property<double> m_vertexSeedMip{
       this, "VertexSeedMIP", 2.0,
       "MIPs a cluster needs to seed the vertex layer"};
@@ -967,6 +934,7 @@ private:
       m_clusterHandles;
   std::vector<std::unique_ptr<DataHandle<edm4hep::TrackCollection>>>
       m_trackHandles;
+  std::unique_ptr<DataHandle<edm4hep::VertexCollection>> m_inVertices;
   std::unique_ptr<DataHandle<edm4hep::ParticleIDCollection>> m_inMuonPID;
   std::unique_ptr<DataHandle<edm4hep::ClusterCollection>> m_inTruth;
   std::unique_ptr<DataHandle<edm4hep::MCParticleCollection>> m_inMC;

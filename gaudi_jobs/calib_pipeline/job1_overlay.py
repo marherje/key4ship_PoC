@@ -19,4 +19,12 @@ overlay.CollectionsMTC      = ['MTCDetHits']
 overlay.MaxEventsPerSource  = int(os.environ.get("MAX_EVENTS", "0"))
 overlay.OutputFile          = os.environ["OUTPUT_FILE"]
 
+# Minimal digitization (smearing per technology + 0.5 MIP cut), constants in
+# simulation/geometry/snd_digitization.py; SND_DIGITIZE=0 turns it off.
+import sys as _sys
+from pathlib import Path as _P
+_sys.path.insert(0, str(_P(__file__).resolve().parents[2] / "simulation" / "geometry"))
+import snd_digitization
+snd_digitization.configure_overlay(overlay)
+
 ApplicationMgr(EvtSel="NONE", EvtMax=1, TopAlg=[overlay], ExtSvc=[])

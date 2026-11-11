@@ -1,15 +1,15 @@
 # SND_sim proof-of-concept of full key4hep sim+reco chain: dd4hep + ddsim + gaudi
 
-SND PoC with STarget and SiPad — DD4hep v01-35 / key4hep 2026-02-01
+SND PoC with STarget and SiPad — DD4hep v01-36 / key4hep 2026-04-08
 
 ## Target stack (key4hep latest release in Feb 2026)
 - DD4hep: v01-35
-- ddsim: integrated in DD4hep v01-35
+- ddsim: integrated in DD4hep v01-36
 - Geant4: 11.x
 - Gaudi: v4x series
 - ROOT: 6.36+
 - Platform: lxplus.cern.ch, AlmaLinux 9
-- Source: /cvmfs/sw.hsf.org/key4hep/setup.sh -r 2026-02-01
+- Source: /cvmfs/sw.hsf.org/key4hep/setup.sh -r 2026-04-08
 
 ## Build and run
 

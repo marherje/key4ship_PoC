@@ -1,0 +1,33 @@
+{
+ "truth": {
+  "SNDHadronicClusterer.AxisBeamPrior": 0.0
+ },
+ "nuclue": {
+  "SNDHadronicClusterer.AxisBeamPrior": 0.0
+ },
+ "k4clue": {
+  "K4CLUE3D.CriticalDistance": 2.0,
+  "K4CLUE3D.FollowerDistance": 2.0,
+  "K4CLUE3D.MinLocalDensity": 0.04,
+  "SNDHadronicClusterer.AxisBeamPrior": 0.0
+ },
+ "cyberclustermod": {
+  "SNDHadronicClusterer.MergeRadiusMoliere": [
+   3.0,
+   3.0,
+   5.4
+  ],
+  "SNDHadronicClusterer.MergeAngle": 0.6,
+  "SNDHadronicClusterer.ConeAxisMode": 1,
+  "SNDHadronicClusterer.AxisBeamPrior": 0.0
+ },
+ "arbor": {
+  "SNDHadronicClusterer.ArborDepthX0": 2.0,
+  "SNDHadronicClusterer.ArborRadiusMoliere": [
+   1.5,
+   1.5,
+   1.5
+  ],
+  "SNDHadronicClusterer.AxisBeamPrior": 0.0
+ }
+}

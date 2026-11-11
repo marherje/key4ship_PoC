@@ -45,6 +45,7 @@ public:
                : nullptr;
     m_offsets = intParam(frame, "MCParticleSourceOffsets");
     m_sourceIDs = intParam(frame, "MCParticleSourceIDs");
+    buildFold();
 
     for (const auto& [collName, paramName] : collections) {
       const auto* coll = dynamic_cast<const edm4hep::SimCalorimeterHitCollection*>(
@@ -59,7 +60,7 @@ public:
         for (const auto& c : hit.getContributions()) {
           if (k >= ids.size()) break;
           const int idx = globalIndex(ids[k], c.getPDG());
-          if (idx >= 0) acc[idx] += c.getEnergy();
+          if (idx >= 0) acc[m_fold.empty() ? idx : m_fold[idx]] += c.getEnergy();
           ++k;
         }
       }
@@ -103,6 +104,40 @@ public:
   const edm4hep::MCParticleCollection* mcParticles() const { return m_mc; }
 
 private:
+  // With every Geant4 particle kept (KEEP_ALL samples, e.g. nu_tau) a
+  // contribution points at the secondary that deposited it, not at the
+  // particle the analysis means. Fold every index onto the visible primary
+  // it descends from: its first generator-status-1 ancestor, or a tau's
+  // direct daughter (the tau decays in Geant4). When only the primaries are
+  // kept, every contribution is already on one and this is the identity.
+  void buildFold() {
+    if (!m_mc) return;
+    const int n = static_cast<int>(m_mc->size());
+    m_fold.assign(n, -1);
+    std::vector<int> path;
+    for (int i = 0; i < n; ++i) {
+      int cur = i, res = -1;
+      path.clear();
+      while (true) {
+        if (m_fold[cur] >= 0) { res = m_fold[cur]; break; }
+        const auto p = (*m_mc)[cur];
+        const auto parents = p.getParents();
+        if (p.getGeneratorStatus() == 1 || parents.empty()) { res = cur; break; }
+        const auto par = parents[0];
+        const int pi = par.getObjectID().index;
+        if ((par.getGeneratorStatus() == 1 && std::abs(par.getPDG()) == 15) ||
+            pi < 0 || pi >= n) {
+          res = cur;
+          break;
+        }
+        path.push_back(cur);
+        cur = pi;
+      }
+      for (int k : path) m_fold[k] = res;
+      m_fold[i] = res;
+    }
+  }
+
   static std::vector<int> intParam(const podio::Frame& frame,
                                    const std::string& name) {
     auto v = frame.getParameter<std::vector<int>>(name);
@@ -126,6 +161,7 @@ private:
   const edm4hep::MCParticleCollection* m_mc = nullptr;
   std::vector<int> m_offsets;
   std::vector<int> m_sourceIDs;
+  std::vector<int> m_fold;  // MC index -> visible primary (buildFold)
   std::map<uint64_t, std::map<int, double>> m_byCell;
 };
 

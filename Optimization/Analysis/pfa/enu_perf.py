@@ -46,10 +46,31 @@ HIT_COLLS = ["SiTargetCaloHits", "SiPadCaloHits",
 CLUSTER_COLLS = ["SiTargetLayerClusters", "SiPadLayerClusters",
                  "MTCSciFiLayerClusters", "MTCScintLayerClusters"]
 E_BINS = [(0, 2), (2, 5), (5, 10), (10, 20), (20, 1e9)]
-# Phase 1.5 binned the true vertex z like this, and measured the ceiling
+# Vertex zones: which detector the true vertex is in, the MTC cut in three
+# equal parts, taken from the z of the layers seen in the file -- not from
+# millimetres, which moved when the MOBO layout was chained from z = 0
+# (2026-10-23). Phase 1.5 used fixed bins on the old baseline,
+# (-2000,-500) (-500,500) (500,1500) (1500,2500) (2500,3400) mm, with ceilings
 # E_vis,nomu / E_had,sum = 0.949 / 0.888 / 0.790 / 0.728 / 0.638.
-Z_BINS = [(-2000, -500), (-500, 500), (500, 1500), (1500, 2500), (2500, 3400)]
-BOUND_1_5 = [0.949, 0.888, 0.790, 0.728, 0.638]
+DET_NAMES = {0: "SiTarget", 1: "SiPad", 2: "MTC"}
+
+
+def vertex_zones(layer_z):
+    """[(label, z_lo, z_hi)] from {(det, layer): z} of the layers seen."""
+    span = {}
+    for (det, _), z in layer_z.items():
+        lo, hi = span.get(det, (z, z))
+        span[det] = (min(lo, z), max(hi, z))
+    zones = []
+    for det in sorted(span):
+        lo, hi = span[det]
+        if det == 2:
+            step = (hi - lo) / 3.0
+            for k, part in enumerate(("front", "middle", "back")):
+                zones.append((f"MTC {part}", lo + k * step, lo + (k + 1) * step))
+        else:
+            zones.append((DET_NAMES.get(det, str(det)), lo, hi))
+    return zones
 NU_PDGS = {12, 14, 16}
 LEPTONS = {11, 13, 15}
 # Same factors SNDPFOBuilder applies (job6_pfa.py), so the ceiling is on the
@@ -236,17 +257,23 @@ def main(argv):
               f"{sigma68(ratio):>10.3f} {median(ceil_):>8.3f} "
               f"{median(ratio) - median(ceil_):>+7.3f}")
     print()
-    print(f"{'z_vtx,true':>14} {'N':>5} {'ratio':>7} {'sigma68/E':>10} "
-          f"{'ceiling':>8} {'gap':>7} {'1.5':>6}")
-    for (lo, hi), b15 in zip(Z_BINS, BOUND_1_5):
-        sel = [r for r in good if r["vtx"] and lo <= r["vtx"][2] < hi]
+    print(f"{'vertex zone':>14} {'N':>5} {'ratio':>7} {'sigma68/E':>10} "
+          f"{'ceiling':>8} {'gap':>7}")
+    zones = vertex_zones(layer_z)
+    for k, (label, lo, hi) in enumerate(zones):
+        # a vertex up to one layer in front of a detector's first plane
+        # belongs to it; the last zone takes everything behind it
+        last = k == len(zones) - 1
+        sel = [r for r in good if r["vtx"]
+               and (k == 0 or r["vtx"][2] >= lo)
+               and (last or r["vtx"][2] < zones[k + 1][1])]
         if not sel:
             continue
         ratio = [r["pfa_E_had"] / r["e_had_true"] for r in sel]
         ceil_ = [r["e_nomu"] / r["e_had_true"] for r in sel]
-        print(f"{bin_label(lo, hi):>14} {len(sel):>5} {median(ratio):>7.3f} "
+        print(f"{label:>14} {len(sel):>5} {median(ratio):>7.3f} "
               f"{sigma68(ratio):>10.3f} {median(ceil_):>8.3f} "
-              f"{median(ratio) - median(ceil_):>+7.3f} {b15:>6.3f}")
+              f"{median(ratio) - median(ceil_):>+7.3f}")
     # Where the excess over the ceiling comes from: an NC event has no muon
     # to lose, a numu CC whose muon was not found keeps the muon's own
     # deposit (a MIP through metres of sampled tungsten and iron, calibrated

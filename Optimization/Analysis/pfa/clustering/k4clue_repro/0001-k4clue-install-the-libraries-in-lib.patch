@@ -1,0 +1,31 @@
+From 61bd6cc7a8123b3e43e8799755f8f52cf5131aa5 Mon Sep 17 00:00:00 2001
+From: "Jesus P. Marquez" <marquezh@cern.ch>
+Date: Sat, 24 Oct 2026 13:12:46 +0200
+Subject: [PATCH] k4clue: install the libraries in lib, like the other Key4hep
+ packages
+
+Since #648 the k4clue recipe only puts <prefix>/lib on LD_LIBRARY_PATH, but
+k4Clue installs libClueGaudiAlgorithmWrapper.so and its .components/.confdb
+in <prefix>/lib64 (CMake's GNUInstallDirs default on EL9), so k4run cannot
+find the ClueGaudiAlgorithmWrapper factories or configurables (seen in the
+2026-02-01 and 2026-04-08 releases). Set CMAKE_INSTALL_LIBDIR=lib, as
+k4reccalorimeter, k4gaudipandora, k4reco and others already do.
+---
+ packages/k4clue/package.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/packages/k4clue/package.py b/packages/k4clue/package.py
+index 9e5f635..79bfba8 100644
+--- a/packages/k4clue/package.py
++++ b/packages/k4clue/package.py
+@@ -87,6 +87,7 @@ class K4clue(CMakePackage, Key4hepPackage):
+                 "CMAKE_CXX_STANDARD", self.spec["root"].variants["cxxstd"].value
+             ),
+             self.define("BUILD_TESTING", self.run_tests),
++            self.define("CMAKE_INSTALL_LIBDIR", "lib"),
+         ]
+         return args
+ 
+-- 
+2.52.0
+

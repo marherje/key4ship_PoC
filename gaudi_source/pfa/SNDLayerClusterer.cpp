@@ -3,6 +3,7 @@
 #include "k4FWCore/DataHandle.h"
 #include "edm4hep/CalorimeterHitCollection.h"
 #include "edm4hep/ClusterCollection.h"
+#include "edm4hep/TrackCollection.h"
 
 #include "SNDCellDecoder.h"
 
@@ -11,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -74,6 +76,9 @@ public:
         m_inputCollection.value(), Gaudi::DataHandle::Reader, this);
     m_out = std::make_unique<DataHandle<edm4hep::ClusterCollection>>(
         m_outputCollection.value(), Gaudi::DataHandle::Writer, this);
+    for (const auto& c : m_trackColls.value())
+      m_tracks.push_back(std::make_unique<DataHandle<edm4hep::TrackCollection>>(
+          c, Gaudi::DataHandle::Reader, this));
 
     info() << "[SNDLayerClusterer] " << m_inputCollection.value() << " -> "
            << m_outputCollection.value()
@@ -95,6 +100,15 @@ public:
     // mixes views -- the MTC SciFi one holds U and V -- is handled here and
     // not by the caller.
     std::map<std::pair<int, int>, std::vector<HitRef>> byLayerView;
+    // Track trails (TrackCollections): MIP-like hits on a reconstructed track
+    // are clustered apart from the rest, so a charged particle's trail is not
+    // merged into a shower it crosses in one projection of a strip view.
+    std::set<uint64_t> trackCells;
+    for (const auto& th : m_tracks)
+      if (const auto* tc = th->get())
+        for (const auto& t : *tc)
+          for (const auto& h : t.getTrackerHits()) trackCells.insert(h.getCellID());
+    std::map<std::pair<int, int>, std::vector<HitRef>> trailByLayerView;
 
     for (const auto& hit : *hits) {
       const auto a = m_decoder->decode(m_inputCollection.value(),
@@ -105,7 +119,9 @@ public:
       m_decoder->channel(m_inputCollection.value(), hit.getCellID(),
                          &r.cx, &r.cy);
       r.twoD = (a.view == snd::View::TwoD);
-      byLayerView[{a.layerOrdinal, static_cast<int>(a.view)}].push_back(r);
+      const bool onTrack = !trackCells.empty() && trackCells.count(hit.getCellID()) &&
+                           hit.getEnergyError() <= m_trackHitMaxMip.value();
+      (onTrack ? trailByLayerView : byLayerView)[{a.layerOrdinal, static_cast<int>(a.view)}].push_back(r);
     }
 
     for (auto& [key, group] : byLayerView) {
@@ -117,6 +133,13 @@ public:
         for (auto& part : splitOnMaxima(proto, twoD)) {
           writeCluster(*clusters, part, layerOrdinal, view);
         }
+      }
+    }
+    for (auto& [key, group] : trailByLayerView) {
+      const bool twoD = !group.empty() && group.front().twoD;
+      for (auto& proto : connectedGroups(group, twoD)) {
+        writeCluster(*clusters, proto, key.first, key.second, true);
+        ++m_nTrail;
       }
     }
 
@@ -131,7 +154,9 @@ public:
       info() << "[SNDLayerClusterer] " << m_outputCollection.value() << ": "
              << m_nClusters << " clusters in " << m_nEvents << " events ("
              << static_cast<double>(m_nClusters) / m_nEvents
-             << " per event)" << endmsg;
+             << " per event)";
+      if (m_nTrail > 0) info() << ", " << static_cast<double>(m_nTrail) / m_nEvents << " track-trail clusters per event";
+      info() << endmsg;
     }
     return Gaudi::Algorithm::finalize();
   }
@@ -266,9 +291,11 @@ private:
     return out;
   }
 
+  // shapeParameters: [0] layer ordinal, [1] nhit, [2] width, [3] z,
+  // [4] MIPs, [5] 1 for a track trail (TrackCollections), else 0.
   void writeCluster(edm4hep::ClusterCollection& coll,
                     const std::vector<HitRef>& hits,
-                    int layerOrdinal, int view) const {
+                    int layerOrdinal, int view, bool trail = false) const {
     if (hits.empty()) return;
     double eSum = 0.0, mipSum = 0.0;
     double sx = 0.0, sy = 0.0, sz = 0.0;
@@ -320,9 +347,18 @@ private:
     cl.addToShapeParameters(static_cast<float>(width));
     cl.addToShapeParameters(static_cast<float>(sz / norm));
     cl.addToShapeParameters(static_cast<float>(mipSum));
+    cl.addToShapeParameters(trail ? 1.0f : 0.0f);
     for (const auto& h : hits) cl.addToHits(h.hit);
   }
 
+  Gaudi::Property<std::vector<std::string>> m_trackColls{
+      this, "TrackCollections", {},
+      "Tracks whose MIP-like hits are clustered apart as trails (shapeParameters[5] = 1); "
+      "empty = off"};
+  Gaudi::Property<double> m_trackHitMaxMip{
+      this, "TrackHitMaxMIP", 2.5, "A track hit above this many MIPs stays with the calorimeter clusters"};
+  std::vector<std::unique_ptr<DataHandle<edm4hep::TrackCollection>>> m_tracks;
+  mutable long m_nTrail = 0;
   Gaudi::Property<std::string> m_inputCollection{
       this, "InputCollection", "", "CalorimeterHit collection to cluster"};
   Gaudi::Property<std::string> m_outputCollection{

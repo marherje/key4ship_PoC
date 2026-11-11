@@ -466,6 +466,18 @@ seq.HoughMaxMultiplicity  = 10.0  # safety net after the isolation filter
 # dropped, so a track that stops inside the SiTarget keeps its seed.
 seq.GhostResolveWindow    = 10.0  # mm
 
+# SiTarget vertex from the strip hits (SND_SITARGET_VERTEX=1, MOBO evaluator
+# option sitarget_vertex): the projective SiTarget tracking of the nutau4k study
+# (docs/sitarget_tracking_status.md, variant rwhit) and the vertex search on
+# top, primary from the hits. Tested on base20, thickW and t00184.
+if _os.environ.get("SND_SITARGET_VERTEX") == "1":
+    seq.ProjectiveStripTracking = True
+    seq.ProjectiveCKFFallback   = False
+    seq.ProjPairMaxStartGap     = 3
+    seq.ProjHeadRewalk          = 0.5
+    seq.VertexFinding           = True
+    seq.VertexFromHits          = True
+
 # NOTE: no SiPadWeight and no AnnealingIterations. Those properties do not
 # exist on this algorithm: the per-detector fits have no cross-detector
 # ambiguity to resolve, so every measurement enters at its nominal variance.

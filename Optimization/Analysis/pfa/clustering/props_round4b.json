@@ -1,0 +1,3 @@
+{"hybrid@cm2": {"SNDHadronicClusterer.HybridEMAlgorithm": "nuclue", "SNDHadronicClusterer.HybridHadAlgorithm": "cluemod", "SNDHadronicClusterer.CriticalDistanceMoliere": [2.0, 2.0, 3.6]},
+ "hybrid@cyber": {"SNDHadronicClusterer.HybridEMAlgorithm": "nuclue", "SNDHadronicClusterer.HybridHadAlgorithm": "cybercluster", "SNDHadronicClusterer.MergeRadiusMoliere": [3.0, 3.0, 5.4], "SNDHadronicClusterer.MergeAngle": 0.6},
+ "hybrid@robust_cyber": {"SNDHadronicClusterer.HybridEMAlgorithm": "nuclue", "SNDHadronicClusterer.HybridHadAlgorithm": "cybercluster", "SNDHadronicClusterer.NuClueDepthStepScale": 1, "SNDHadronicClusterer.MergeRadiusMoliere": [3.0, 3.0, 5.4], "SNDHadronicClusterer.MergeAngle": 0.6}}

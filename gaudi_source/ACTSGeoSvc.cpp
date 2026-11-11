@@ -1,5 +1,6 @@
 #include "ACTSGeoSvc.h"
 #include "DD4hep/Detector.h"
+#include "DD4hep/DD4hepUnits.h"
 #include "TGeoManager.h"
 #include "TGeoMatrix.h"
 #include "TGeoBBox.h"
@@ -25,6 +26,8 @@
 #include "Acts/Material/Material.hpp"
 #include "Acts/Material/MaterialSlab.hpp"
 #include "Acts/Material/HomogeneousSurfaceMaterial.hpp"
+#include "Acts/Material/Interactions.hpp"
+#include "Acts/Definitions/PdgParticle.hpp"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -73,13 +76,17 @@ ACTSGeoSvc::ACTSGeoSvc(const std::string& name, ISvcLocator* svcLoc)
 namespace {
 // Query DD4hep for radiation length and nuclear interaction length of a
 // named material, then pack into an Acts::MaterialSlab of the given thickness.
-// DD4hep radLength()/intLength() return cm; ACTS wants mm.
+// DD4hep radLength()/intLength() return cm and density() returns g/cm3; ACTS
+// wants native units (mm, and mass in its own GeV-based unit). Passing the
+// density as a bare number left it ~1e-20 of its value, so the fits applied
+// multiple scattering (X0 only) but essentially no energy loss.
 Acts::MaterialSlab makeSlab(const std::string& matName, double thicknessMm) {
     auto& desc = dd4hep::Detector::getInstance();
     dd4hep::Material mat = desc.material(matName);
     float X0  = static_cast<float>(mat.radLength() * 10.0);   // cm → mm
     float L0  = static_cast<float>(mat.intLength() * 10.0);   // cm → mm
-    float rho = static_cast<float>(mat.density());             // g/cm³
+    float rho = static_cast<float>(mat.density() *              // g/cm³ → native
+                                   (Acts::UnitConstants::g / Acts::UnitConstants::cm3));
     float A   = static_cast<float>(mat.A());
     float Z   = static_cast<float>(mat.Z());
     return Acts::MaterialSlab(
@@ -360,44 +367,64 @@ StatusCode ACTSGeoSvc::initialize() {
         nullptr,
         Acts::active);
 
-    // Attach surface material from DD4hep — never hard-code X0/rho.
-    // Layout confirmed from SND_compact.xml layer slice order.
+    // Attach surface material from DD4hep — never hard-code X0/rho, nor the
+    // thicknesses: geometry variants (MOBO) change them. They used to be
+    // literals here and had drifted from SND_compact.xml: SiPad tungsten
+    // 3.5mm instead of 10mm (multiple scattering under-estimated by ~1.7x,
+    // energy loss by ~2.5x), the scintillator plane 15mm instead of 20mm.
+    // Layout follows the slice order of each detector's XML.
     {
+        auto& desc = dd4hep::Detector::getInstance();
+        auto mm = [&desc](const char* name) {
+            return desc.constant<double>(name) / dd4hep::mm;
+        };
+        auto stack = [](std::initializer_list<Acts::MaterialSlab> slabs) {
+            Acts::MaterialSlab out;
+            bool first = true;
+            for (const auto& sl : slabs) {
+                out = first ? sl : Acts::MaterialSlab::combineLayers(out, sl);
+                first = false;
+            }
+            return out;
+        };
         std::shared_ptr<const Acts::ISurfaceMaterial> surfMat;
         if (pi.detID == 0) {
-            // SiTarget: TungstenDens1910(3.5mm) upstream of plane=0 only
-            if (pi.plane == 0) {
-                surfMat = std::make_shared<Acts::HomogeneousSurfaceMaterial>(
-                    Acts::MaterialSlab::combineLayers(
-                        makeSlab("TungstenDens1910", 3.5),
-                        makeSlab("Silicon", 0.3)));
-            } else {
-                surfMat = std::make_shared<Acts::HomogeneousSurfaceMaterial>(
-                    makeSlab("Silicon", 0.3));
-            }
-        } else if (pi.detID == 1) {
-            // SiPad: TungstenDens1910(3.5mm) + Silicon(0.65mm); skip thin Cu/CF
+            // SiTarget: tungsten upstream of the X sensor (plane=0) only
+            const double si = mm("SiTarget_sensor_thickness");
             surfMat = std::make_shared<Acts::HomogeneousSurfaceMaterial>(
-                Acts::MaterialSlab::combineLayers(
-                    makeSlab("TungstenDens1910", 3.5),
-                    makeSlab("Silicon", 0.65)));
+                pi.plane == 0
+                    ? stack({makeSlab("TungstenDens1910", mm("SiTarget_WThickness")),
+                             makeSlab("Silicon", si)})
+                    : makeSlab("Silicon", si));
+        } else if (pi.detID == 1) {
+            // SiPad layer: W, CF, Cu, Si (sensor), Cu, PCB; the air slices
+            // carry nothing.
+            surfMat = std::make_shared<Acts::HomogeneousSurfaceMaterial>(
+                stack({makeSlab("TungstenDens1910", mm("SiPad_WThickness")),
+                       makeSlab("CarbonFiber", mm("SiPad_CFThickness")),
+                       makeSlab("Copper", mm("SiPad_KaptonThickness")),
+                       makeSlab("Silicon", mm("SiPad_WaferThickness650")),
+                       makeSlab("Copper", mm("SiPad_KaptonThickness")),
+                       makeSlab("PCB", mm("SiPad_PcbThickness"))}));
         } else if (pi.detID == 2) {
+            const double scifi = mm("MTC_SciFiThickness");
+            const double inner = mm("MTC_InnerIronThickness");
             if (pi.plane == 0) {
-                // MTC U: 50mm outer + 3mm inner iron upstream, then scifi
+                // MTC U: outer + inner iron upstream, then the U scifi
                 surfMat = std::make_shared<Acts::HomogeneousSurfaceMaterial>(
-                    Acts::MaterialSlab::combineLayers(
-                        makeSlab("Iron", 53.0),
-                        makeSlab("Scintillator", 1.35)));
+                    stack({makeSlab("Iron", mm("MTC_FeThickness") + inner),
+                           makeSlab("Scintillator", scifi)}));
             } else if (pi.plane == 1) {
-                // MTC V: only 1mm air between U and V — just attach scifi
+                // MTC V scifi, plus the rest of the layer downstream of it:
+                // inner iron and the scintillator plane. That plane is not
+                // extracted as a surface (only slice_2/slice_4 are), so its
+                // material used to be dropped altogether -- 42 x ~10 MeV a
+                // muon lost in Geant4 and not in the fit. V is the nearest
+                // surface, ~20mm upstream of it.
                 surfMat = std::make_shared<Acts::HomogeneousSurfaceMaterial>(
-                    makeSlab("Scintillator", 1.35));
-            } else if (pi.plane == 2) {
-                // MTC Scint: 3mm inner iron upstream, then scintillator
-                surfMat = std::make_shared<Acts::HomogeneousSurfaceMaterial>(
-                    Acts::MaterialSlab::combineLayers(
-                        makeSlab("Iron", 3.0),
-                        makeSlab("Scintillator", 15.0)));
+                    stack({makeSlab("Scintillator", scifi),
+                           makeSlab("Iron", inner),
+                           makeSlab("Scintillator", mm("MTC_ScintThickness"))}));
             }
         }
         if (surfMat) {
@@ -408,15 +435,39 @@ StatusCode ACTSGeoSvc::initialize() {
     allLayers.push_back(layer);
   }
 
-  // Material sanity dump — eyeball one surface: Si X0~93.7mm, Fe X0~17.6mm, W X0~3.5mm
-  for (const auto& de : m_detectorElements) {
-    const auto* mat = de->surface().surfaceMaterial();
-    if (!mat) continue;
-    auto slab = mat->materialSlab(Acts::Vector2{0, 0});
-    info() << "[ACTSGeoSvc] MatDump: X0=" << slab.material().X0()
-           << " mm  L0=" << slab.material().L0()
-           << " mm  t=" << slab.thickness() << " mm" << endmsg;
-    break;
+  // Material sanity dump — one line per distinct slab: Si X0~93.7mm,
+  // Fe X0~17.6mm, W X0~3.5mm; rho in g/cm3 and the mean / most probable
+  // energy loss of a 3 GeV muon crossing it at normal incidence
+  // (53 mm Fe + scifi should give ~75 MeV mean).
+  {
+    std::vector<float> seen;
+    for (const auto& de : m_detectorElements) {
+      const auto* mat = de->surface().surfaceMaterial();
+      if (!mat) continue;
+      auto slab = mat->materialSlab(Acts::Vector2{0, 0});
+      bool dup = false;
+      for (float t : seen) dup = dup || std::abs(t - slab.thickness()) < 1e-3f;
+      if (dup) continue;
+      seen.push_back(slab.thickness());
+      const float mMu  = 0.10566f * Acts::UnitConstants::GeV;
+      const float qop  = 1.f / (3.f * Acts::UnitConstants::GeV);
+      const float eMean = Acts::computeEnergyLossMean(
+          slab, Acts::PdgParticle::eMuon, mMu, qop, 1.f);
+      const float eMode = Acts::computeEnergyLossMode(
+          slab, Acts::PdgParticle::eMuon, mMu, qop, 1.f);
+      info() << "[ACTSGeoSvc] MatDump: X0=" << slab.material().X0()
+             << " mm  L0=" << slab.material().L0()
+             << " mm  rho=" << slab.material().massDensity() /
+                                   (Acts::UnitConstants::g / Acts::UnitConstants::cm3)
+             << " g/cm3  t=" << slab.thickness()
+             << " mm  dE(3 GeV mu) mean=" << eMean / Acts::UnitConstants::MeV
+             << " mode=" << eMode / Acts::UnitConstants::MeV << " MeV"
+             << "  sigma(q/p) 30 GeV mu, Landau: "
+             << Acts::computeEnergyLossLandauSigmaQOverP(
+                    slab, mMu, 1.f / (30.f * Acts::UnitConstants::GeV), 1.f) *
+                    Acts::UnitConstants::GeV
+             << " /GeV" << endmsg;
+    }
   }
 
   // ---- Step 3: Create navigation layers at boundaries --------------------
@@ -575,6 +626,28 @@ StatusCode ACTSGeoSvc::initialize() {
   info() << "[ACTSGeoSvc] Layers per detector: SiTarget="
          << m_nLayersByDet[0] << " SiPad=" << m_nLayersByDet[1]
          << " MTC=" << m_nLayersByDet[2] << endmsg;
+
+  // Material budget the fit sees, per detector: what a 10 GeV muon at
+  // normal incidence loses crossing every surface's slab (mean, Bethe +
+  // radiative). Compare with the Geant4 truth (p0 - p_end of a muon gun)
+  // to tell a missing slab from a mis-modelled one.
+  for (int det = 0; det < static_cast<int>(m_surfacesByDet.size()); ++det) {
+    double eSum = 0.0, x0Sum = 0.0;
+    int nMat = 0;
+    for (const auto* sf : m_surfacesByDet[det]) {
+      const auto* mat = sf->surfaceMaterial();
+      if (!mat) continue;
+      const auto slab = mat->materialSlab(Acts::Vector2{0, 0});
+      eSum += Acts::computeEnergyLossMean(
+          slab, Acts::PdgParticle::eMuon, 0.10566f * Acts::UnitConstants::GeV,
+          1.f / (10.f * Acts::UnitConstants::GeV), 1.f);
+      x0Sum += slab.thicknessInX0();
+      ++nMat;
+    }
+    info() << "[ACTSGeoSvc] MatBudget det=" << det << ": " << nMat
+           << " surfaces with material, " << x0Sum << " X0, mean dE(10 GeV mu) = "
+           << eSum / Acts::UnitConstants::GeV << " GeV" << endmsg;
+  }
 
   return StatusCode::SUCCESS;
 }

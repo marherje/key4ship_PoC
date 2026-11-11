@@ -596,17 +596,80 @@ experiment=snd_genie_pfa executor=local max_trials=1` (un solo proceso; mide
 
 ---
 
-# FASE 6 (opcional; sólo si el usuario la pide) — Cascadas EM: ν_e CC y π⁰
+# PHASE 6 — Cluster description: ShowerVariables and ClusterOnset (requested 2026-10-21)
 
-**Haz** `gaudi_source/pfa/SNDEMShowerFinder.cpp` sobre los clusters de capa no usados:
-semillas = máximos locales densos (E > 5 MIP en ≤ 3 canales) en las 10 capas siguientes al
-vértice; enlace recto capa a capa desde el vértice (el `HoughClusteringAlg` de CyberPFA
-reducido a rectas desde un punto conocido); ajuste del perfil longitudinal (Γ, `t_max ≈
-ln(E/E_c) − 0.5` en X₀ de W) y lateral (R_M(W) ≈ 9 mm); e vs γ por presencia de una
-`SiTargetTrack` que empiece en el vértice. `pfa_flavour = 12` si hay cascada EM ≥
-`MinEMEnergy` unida al vértice y no hay muón. Validación: eficiencia/pureza ν_e CC vs NC
-con π⁰; resolución de E_e con las guns de e⁻ del paso 1.3; muestra GENIE filtrada
-`genie_gst_to_hepmc.py --flavour 12`.
+*Replaces the original phase-6 sketch (an `SNDEMShowerFinder` with Hough lines from the
+vertex). Decided with the user on 2026-10-21: no hadron track–cluster matching and no
+"classic PFA" — the SND has no field in the target and hadrons shower within centimetres,
+so there is no tracker momentum to substitute for their energy. Instead every 3D cluster is
+DESCRIBED, so that later stages (EM identification, per-object compensation, nu_e / nu_tau /
+LDM selection, eventually a two-stage BDT/NN once the detector is fixed) work on objects.*
+
+Rules on top of section B: every length that sets a threshold is in effective Moliere radii
+of the detector's stack, every depth in X0 or lambda_I, every cell size read from the DD4hep
+segmentation (`cellDimensions`) — all computed from the geometry, because the MOBO search
+changes absorber thicknesses, gaps and layer counts.
+
+## Step 6.1 — Truth-level prototype (Python) ☑
+`/eos/.../snd_pfa/scripts/cluster_descr_study.py` + `cluster_descr_report.py` on guns (e-, gamma,
+pi+, mu-, p; SiTarget and MTC starts; e- at 30 mrad) and GENIE ref_a. Decides which variables
+are worth implementing (results in `snd_pfa_progress.md`, "Phase 6").
+
+## Step 6.2 — Geometry helpers ☑
+`SNDSamplingWeights.h`: `scanX0LambdaI`, `moliereMm`, `scanMoliereMm`, `detectorMoliereMm`
+(1/R_M,eff = sum(t_i/R_M,i)/sum(t_i) over the detector's span).
+`SNDLayerSequence.h`: beam-ordered layers with their depth in X0 and lambda_I; `CellSizes`
+(cell size per detector/view from the segmentation).
+
+## Step 6.3 — CLUE3D critical distance in Moliere radii ☑
+`SNDHadronicClusterer.CriticalDistanceMoliere` (job6 default 1, 1, 1.8 for SiTarget, SiPad,
+MTC). The mm values split EM showers in the SiTarget, whose R_M,eff is 28 mm, not tungsten's 9.
+
+## Step 6.4 — `SNDShowerShape.h` (ShowerVariables) ☑
+Port of the SiW-ECAL test beam's `EcalShowerVars.h` (siwecal-tb2026) to clusters: per-view
+axis fit on the hits (replaces the point fit in shapeParameters[4..6]), depths in X0,
+X0-binned profile, mip_likeness, transverse RMS and R90 in R_M, CALICE fractal dimension.
+Appended to HadronicClusters' shapeParameters from index 9; names in the metadata entry
+`HadronicClusters_shapeParameterNames`.
+
+## Step 6.5 — `SNDClusterOnsetFinder` (ClusterOnset) ☑
+One `ClusterOnsets` entry per 3D cluster: onset (dense-run rule of the TB's showerOnset),
+stem upstream over all layer clusters, start depth, gap and impact parameter to the vertex
+(X0, lambda_I, R_M), environment, nearest track ending in front; class none / populated /
+isolated / traversed / detached. Runs between SNDHadronicClusterer and SNDPFOBuilder; nothing
+downstream uses it yet. `PFASummaryWriter` writes both sets as the `Clusters3D` RNTuple with
+the dominant MC particle.
+
+## Step 6.6 — Validation on a second geometry
+Guns on MOBO trial t00184 of snd_genie_gen_10k (SiTarget 47 x 8 mm W, slack 15 mm; SiPad
+30 mm W), rendered with the current config.py; same variables, no parameter changed.
+GENIE on a variant comes with the first MOBO campaign that runs this code.
+
+## Step 6.7 — Next: use the description
+EM vs hadronic classification of each cluster (BDT on ShowerVariables + ClusterOnset);
+per-object e/h (EM clusters at the EM scale); nu_e identification (EM cluster at the vertex,
+no muon); nu_tau feasibility on a dedicated sample. e/gamma and the EM direction are limited
+by the geometry (1 X0 of W in front of every Si plane), which is a candidate MOBO objective,
+not a reconstruction parameter.
+
+## Step 6.8 (proposed, after 6.7) — Arbor and a clustering comparison
+Add Arbor (Ruan & Videau; ArborPFA) as a third `SNDHadronicClusterer` algorithm: hits linked
+to their neighbours in the next layers into oriented trees whose root is the shower start.
+In the SiTarget (1D strips) it runs per view in 2D and the views are matched afterwards; in
+the SiPad it is 3D. It is also the natural engine for ClusterOnset (root = start, trunk =
+initial direction). Then compare, on the same events and on two geometries:
+
+| Stage | Options |
+|---|---|
+| 2D (per layer and view) | CyberPFA-like `SNDLayerClusterer` (all), CLUE 2D (optional), none (hits, for Arbor) |
+| 3D | CyberPFA cone linking (`Algorithm=cone`), CLUE3D (default), Arbor |
+| Ceiling | `SNDTruthClusterer` |
+
+Metrics: purity and completeness per particle, clusters per event, E_had / E_nu
+(`cone_compare.py`), and the separations of ShowerVariables / ClusterOnset (`onset_eval.py`).
+Before comparing, give the cone CyberPFA's `AxisMergingAlg` (merge cones whose axes agree):
+without it the cone fragments (62 clusters/event against 19 for CLUE3D) and the comparison
+would measure that, not the linking.
 
 ---
 
@@ -664,7 +727,7 @@ pendientes.
 | `PFOCreatingAlg`, `OutputCreator` | `SNDPFOBuilder` | 4.1 |
 | `HcalClusteringAlg::LongiConeLinking`, `ConeClusteringAlg`, `AxisMergingAlg` | `SNDHadronicClusterer` | 4.3 |
 | ntuple de depuración | `PFASummaryWriter` | 5.1 |
-| `HoughClusteringAlg` (fotones) | `SNDEMShowerFinder` | Fase 6 |
+| `HoughClusteringAlg` (fotones) | not ported: replaced by ClusterOnset / ShowerVariables | Phase 6 |
 
 # Anexo 3 — Riesgos
 
