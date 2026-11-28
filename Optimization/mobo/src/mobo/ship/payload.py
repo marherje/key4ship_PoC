@@ -494,7 +494,9 @@ def measure(spec, workdir, nevents=None):
         # ... and the fiducial region, SiTarget + SiPad: the *_fid metrics drop
         # the interactions in the MTC (and upstream).
         zfid = (zsi[0], constants["SiPad_z_position"] + constants["SiPad_dim_z"] / 2)
-        pfa = metrics_mod.pfa_metrics(str(workdir / PFA_FILE), zsi, zfid)
+        # The SiTarget layer pitch, for the plate-level vertex metrics.
+        pitch = constants.get("SiTarget_spacing")
+        pfa = metrics_mod.pfa_metrics(str(workdir / PFA_FILE), zsi, zfid, pitch)
         if "eff_muon_id" not in pfa:
             raise StepFailed(
                 "metrics",
@@ -525,6 +527,11 @@ def discard_intermediates(workdir, spec):
         return 0
     freed = 0
     doomed = list(Path(workdir).glob("*.root"))
+    # keep_pfa_ntuple: ShipPFA.root (~2 MB, one row per event) stays, so a new
+    # event-level metric can be computed on a finished campaign without
+    # re-simulating it.
+    if spec.get("keep_pfa_ntuple"):
+        doomed = [p for p in doomed if p.name != PFA_FILE]
     # A generated trial adds its own: the two GDMLs (2.4 MB each), the GENIE
     # ghep/gst pair and the HepMC. metrics.json already has what they said.
     doomed += list(Path(workdir).glob("*.gdml"))
@@ -537,6 +544,55 @@ def discard_intermediates(workdir, spec):
         except OSError:
             continue
     return freed
+
+
+def interaction_rates(metrics: dict) -> dict:
+    """Interaction rates per 1e18 POT derived from the whole-geometry rate.
+
+    n_int_fid_per_1e18pot      in the fiducial region (SiTarget + SiPad)
+    n_int_si_per_1e18pot       in the SiTarget alone, where the *_si metrics live
+    n_vtx1mm_si_per_1e18pot    SiTarget interactions whose reconstructed vertex
+                               lies within 1 mm of the truth along the beam
+                               (n_int_si x vtx_frac1mm_si). A thicker SiTarget W
+                               raises the rate and lowers the vertex fraction by
+                               almost the same factor (b10/b10p2 campaigns), so
+                               this is the statistics actually usable for
+                               vertex physics -- but only by construction: the
+                               hit vertex sits at the centre of the W plate,
+                               so vtx_frac1mm_si ~ 0.6 x 2 mm / W. Kept as a
+                               diagnostic.
+    n_vtxplate_si_per_1e18pot  SiTarget interactions whose vertex is placed in
+                               the correct W plate (n_int_si x vtx_frac_plate_si):
+                               the statistics an analysis can actually select.
+    n_useful_si_per_1e18pot    of those, the ones whose shower is also contained
+                               (n_int_si x vtx_frac_useful_si, joint per event):
+                               b10c's objective (cancelled).
+    n_good_si_per_1e18pot      of those, the ones also correctly classified
+                               (muon found / no fake muon / electron found):
+                               the b10g objective.
+    n_goodxy_si_per_1e18pot    of those, the ones whose vertex is also within
+                               2 mm of the truth in x, y (vtx_frac_goodxy_si):
+                               the objective after b10g.
+    """
+    out = {}
+    rate = metrics.get("n_int_per_1e18pot")
+    if rate is None:
+        return out
+    if "frac_fid" in metrics:
+        out["n_int_fid_per_1e18pot"] = rate * metrics["frac_fid"]
+    if "frac_si" in metrics:
+        n_si = out["n_int_si_per_1e18pot"] = rate * metrics["frac_si"]
+        if "vtx_frac1mm_si" in metrics:
+            out["n_vtx1mm_si_per_1e18pot"] = n_si * metrics["vtx_frac1mm_si"]
+        if "vtx_frac_plate_si" in metrics:
+            out["n_vtxplate_si_per_1e18pot"] = n_si * metrics["vtx_frac_plate_si"]
+        if "vtx_frac_useful_si" in metrics:
+            out["n_useful_si_per_1e18pot"] = n_si * metrics["vtx_frac_useful_si"]
+        if "vtx_frac_good_si" in metrics:
+            out["n_good_si_per_1e18pot"] = n_si * metrics["vtx_frac_good_si"]
+        if "vtx_frac_goodxy_si" in metrics:
+            out["n_goodxy_si_per_1e18pot"] = n_si * metrics["vtx_frac_goodxy_si"]
+    return out
 
 
 def main():
@@ -568,14 +624,7 @@ def main():
         analyse(spec, workdir, env, sim_file)
         metrics = measure(spec, workdir, nevents=nevents)
         metrics.update(genie)
-        # The interaction rate in the fiducial region (SiTarget + SiPad).
-        if "n_int_per_1e18pot" in metrics and "frac_fid" in metrics:
-            metrics["n_int_fid_per_1e18pot"] = (
-                metrics["n_int_per_1e18pot"] * metrics["frac_fid"])
-        # ... and in the SiTarget alone, where the per-event *_si metrics live.
-        if "n_int_per_1e18pot" in metrics and "frac_si" in metrics:
-            metrics["n_int_si_per_1e18pot"] = (
-                metrics["n_int_per_1e18pot"] * metrics["frac_si"])
+        metrics.update(interaction_rates(metrics))
 
         finished_cpu = os.times()
         metrics["wall_time_s"] = time.time() - started_wall

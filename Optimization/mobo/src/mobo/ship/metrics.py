@@ -273,7 +273,14 @@ _PFA_FLOAT_COLS = (
 # ones, still gives every other metric.
 _PFA_OPT_INT_COLS = ("e_cluster_found", "vtx_source")
 _PFA_OPT_FLOAT_COLS = ("e_dtheta_mrad", "vtx_true_z", "vtx_reco_z",
-                       "shw_hits_dtheta_mrad", "ptmiss_hits", "ptmiss_true")
+                       "shw_hits_dtheta_mrad", "ptmiss_hits", "ptmiss_true",
+                       "vtx_true_x", "vtx_true_y", "vtx_reco_x", "vtx_reco_y")
+# The transverse vertex columns, for the *xy* plate metrics (absent: no such metrics).
+_XY_COLS = ("vtx_true_x", "vtx_true_y", "vtx_reco_x", "vtx_reco_y")
+# A good vertex is also within this distance of the truth in x, y [mm]. 2 mm by decision
+# (2026-11-24): over b10g it keeps 51-82 % of the good events, more at thin W, and the
+# nu_tau physics needs the transverse vertex. Δr_xy q68 there is 0.6-3.4 mm, ~ W.
+VTX_XY_CUT_MM = 2.0
 # What the SiTarget-vertex metrics need (see pfa_metrics_from_columns).
 _SI_COLS = ("vtx_source", "vtx_true_z", "vtx_reco_z", "shw_hits_dtheta_mrad",
             "ptmiss_hits", "ptmiss_true")
@@ -325,7 +332,7 @@ def read_columns(
 
 def pfa_metrics_from_columns(
     c: dict[str, list[float]], zrange: tuple[float, float] | None = None,
-    fid: tuple[float, float] | None = None,
+    fid: tuple[float, float] | None = None, si_pitch: float | None = None,
 ) -> dict[str, float]:
     """The PFA metrics of one trial, from the EventPFA columns.
 
@@ -364,6 +371,46 @@ def pfa_metrics_from_columns(
                         reco vertex (objective); eff_shw_si where it is defined
       ptmiss_s68_si     sigma68 of ptmiss_hits - ptmiss_true [GeV], events with
                         the true muon identified or no muon at all (objective)
+
+    With `si_pitch` too (the SiTarget layer pitch [mm], SiTarget_spacing), the
+    plate-level view of the same vertex. The hit vertex puts z at the centre of
+    the W plate upstream of its first hit plane, and nearly every interaction
+    happens in the W, so the vertex is in the CORRECT PLATE exactly when
+    |dz| < pitch / 2; within it the error is spread over the plate (~W/sqrt12):
+
+      vtx_frac_plate_si    fraction of the SiTarget events with the vertex in
+                           the correct plate, failures counted (statistics an
+                           analysis can use: it cannot tell, event by event,
+                           where in the plate the interaction was)
+      vtx_dz_plate_s68_si  sigma68 of dz on those events: the z resolution of a
+                           correctly placed vertex, set by the plate thickness
+                           (vtx_dz_s68_si is ~6-7 mm for any W, dominated by
+                           wrong plates, so it cannot play this role)
+      vtx_frac_useful_si   fraction of the SiTarget events, any flavour, with
+                           the vertex in the correct plate AND the shower
+                           contained (<= 30 % of its reconstructed energy in
+                           the MTC), decided event by event. Times the rate it
+                           is n_useful_si_per_1e18pot: a count, so neither
+                           removing the MGC (frac_leak_mtc_fid drops with the
+                           leaky MGC vertices) nor losing interactions to the
+                           MTC can raise it.
+      vtx_frac_good_si     of those, the ones also correctly classified
+                           (_well_classified: nu_mu CC muon found, no fake
+                           muon in NC / nu_e CC, nu_e CC electron found).
+                           Times the rate: n_good_si_per_1e18pot. Needs the
+                           e_cluster_found column.
+      vtx_dr_plate_q68_si  68 % quantile of the transverse distance |r_reco -
+                           r_true| on the correct-plate vertices (needs the
+                           vtx_{true,reco}_{x,y} columns, as the two below)
+      vtx_frac_platexy_si  correct plate AND within VTX_XY_CUT_MM (2 mm) in x, y
+      vtx_frac_goodxy_si   vtx_frac_good_si AND within 2 mm in x, y. Times the
+                           rate: n_goodxy_si_per_1e18pot.
+      mu_purity_si         of the SiTarget events with a muon candidate (nu_tau
+                           CC left out), the share that are nu_mu CC with the
+                           true muon identified: the cleanliness the MGC buys
+                           by stopping hadrons before the MTC, which a count
+                           of good events barely sees (a fake costs it one
+                           event; it contaminates a nu_mu or tau -> mu sample).
 
     With `fid` (a beam range [mm], the SiTarget + SiPad for the campaigns that
     drop the interactions in the MTC): frac_fid, the share of events whose true
@@ -417,7 +464,7 @@ def pfa_metrics_from_columns(
     if zrange is not None and all(k in c for k in _SI_COLS):
         si = [i for i in range(n) if zrange[0] <= c["vtx_true_z"][i] <= zrange[1]]
         m["frac_si"] = len(si) / n if n else math.nan
-        m.update(_vertex_region_metrics(c, si, "si"))
+        m.update(_vertex_region_metrics(c, si, "si", pitch=si_pitch))
         if si:
             # The event-level metrics on the SiTarget interactions alone
             # (eff_muon_id_si, frac_leak_mtc_si, res_ehad_si, ...): a fixed
@@ -442,10 +489,43 @@ def pfa_metrics_from_columns(
     return m
 
 
+def _contained(c: dict[str, list[float]], i: int) -> bool:
+    """The shower of event i (everything but the muon: hadronic or EM, any
+    flavour) keeps at least 70 % of its reconstructed energy out of the MTC --
+    the complement of the frac_leak_mtc cut. An event with no shower in truth
+    (E_had,true <= 50 MeV) has nothing to leak; one with a true shower but none
+    reconstructed is not counted as contained."""
+    if not c["E_had_true"][i] > 0.05:
+        return True
+    e = c["E_had_reco"][i]
+    return e > 0 and c["E_had_reco_mtc"][i] / e <= 0.3
+
+
+def _well_classified(c: dict[str, list[float]], i: int) -> bool:
+    """Event i is classified as an analysis needs it.
+
+    * nu_mu CC: its true muon is identified (muon_matched), as eff_muon_id;
+    * NC and nu_e CC: no muon candidate at all, as fake_muon_nc / fake_muon_nue
+      -- the hadrons the MGC stops before the MTC are what fakes one;
+    * nu_e CC also: the primary-electron cluster is found (eff_e_cluster);
+    * nu_tau CC: no muon requirement (tau -> mu has a true muon, the others do
+      not, and the PFA has no tau tag yet); ~0.2 % of the SiTarget events.
+    """
+    flav = abs(int(c["flavour_true"][i]))
+    if c["is_cc"][i] != 1:
+        return c["n_muon_cand"][i] == 0
+    if flav == 14:
+        return c["muon_matched"][i] > 0
+    if flav == 12:
+        return c["n_muon_cand"][i] == 0 and c["e_cluster_found"][i] > 0
+    return True
+
+
 def _vertex_region_metrics(c: dict[str, list[float]], idx: list[int],
-                           tag: str) -> dict[str, float]:
+                           tag: str, pitch: float | None = None) -> dict[str, float]:
     """The vertex, shower-direction and p_T,miss metrics of the events `idx`
-    (see pfa_metrics_from_columns), their names suffixed with `tag`."""
+    (see pfa_metrics_from_columns), their names suffixed with `tag`; with
+    `pitch`, also the plate-level vertex metrics."""
     if not idx:
         return {}
     fin = math.isfinite
@@ -456,6 +536,45 @@ def _vertex_region_metrics(c: dict[str, list[float]], idx: list[int],
     m["vtx_frac1mm_" + tag] = sum(1 for d in dz if abs(d) < 1.0) / len(idx)
     m["vtx_frac5mm_" + tag] = sum(1 for d in dz if abs(d) < 5.0) / len(idx)
     m["vtx_dz_s68_" + tag] = _sigma68(dz)
+    if pitch is not None and pitch > 0:
+        plate = [d for d in dz if abs(d) < pitch / 2.0]
+        m["vtx_frac_plate_" + tag] = len(plate) / len(idx)
+        m["vtx_dz_plate_s68_" + tag] = _sigma68(plate)
+        # Correct plate AND contained, event by event, every flavour.
+        useful = [i for i in idx
+                  if c["vtx_source"][i] > 0 and fin(c["vtx_reco_z"][i])
+                  and abs(c["vtx_reco_z"][i] - c["vtx_true_z"][i]) < pitch / 2.0
+                  and _contained(c, i)]
+        m["vtx_frac_useful_" + tag] = len(useful) / len(idx)
+        # ... AND correctly classified: the score of snd_genie_pfa_b10g.
+        good = None
+        if "e_cluster_found" in c:
+            good = [i for i in useful if _well_classified(c, i)]
+            m["vtx_frac_good_" + tag] = len(good) / len(idx)
+        # The same vertex in the transverse plane: the plate fixes z only.
+        if all(k in c for k in _XY_COLS):
+            def dr(i):
+                return math.hypot(c["vtx_reco_x"][i] - c["vtx_true_x"][i],
+                                  c["vtx_reco_y"][i] - c["vtx_true_y"][i])
+            on_plate = [i for i in idx
+                        if c["vtx_source"][i] > 0 and fin(c["vtx_reco_z"][i])
+                        and abs(c["vtx_reco_z"][i] - c["vtx_true_z"][i]) < pitch / 2.0]
+            drs = [dr(i) for i in on_plate]
+            m["vtx_dr_plate_q68_" + tag] = _quantile([d for d in drs if fin(d)], 0.68)
+            m["vtx_frac_platexy_" + tag] = sum(1 for d in drs if d < VTX_XY_CUT_MM) / len(idx)
+            if good is not None:
+                m["vtx_frac_goodxy_" + tag] = (
+                    sum(1 for i in good if dr(i) < VTX_XY_CUT_MM) / len(idx))
+    # Muon-tag purity: of the events with a muon candidate, the share that are
+    # nu_mu CC with the TRUE muon identified. Impure = NC / nu_e CC with a fake
+    # muon (hadrons the MGC did not stop) or nu_mu CC with the wrong track.
+    # nu_tau CC are left out: tau -> mu has a real muon and there is no tau tag.
+    tagged = [i for i in idx if c["n_muon_cand"][i] > 0
+              and not (c["is_cc"][i] == 1 and abs(int(c["flavour_true"][i])) == 16)]
+    if tagged:
+        right = sum(1 for i in tagged if c["is_cc"][i] == 1
+                    and abs(int(c["flavour_true"][i])) == 14 and c["muon_matched"][i] > 0)
+        m["mu_purity_" + tag] = right / len(tagged)
     dth = [c["shw_hits_dtheta_mrad"][i] for i in idx if fin(c["shw_hits_dtheta_mrad"][i])]
     m["eff_shw_" + tag] = len(dth) / len(idx)
     m["shw_dtheta_q68_" + tag] = _quantile(dth, 0.68)
@@ -471,9 +590,10 @@ def _vertex_region_metrics(c: dict[str, list[float]], idx: list[int],
 
 
 def pfa_metrics(path: str, zrange: tuple[float, float] | None = None,
-                fid: tuple[float, float] | None = None) -> dict[str, float]:
-    """PFA metrics from a ShipPFA.root (job7_pfa_rntuple.py); `zrange` and `fid`
-    as in pfa_metrics_from_columns.
+                fid: tuple[float, float] | None = None,
+                si_pitch: float | None = None) -> dict[str, float]:
+    """PFA metrics from a ShipPFA.root (job7_pfa_rntuple.py); `zrange`, `fid`
+    and `si_pitch` as in pfa_metrics_from_columns.
 
     An absent file or RNTuple returns {} rather than raising, as track_metrics
     does: a chain without the PFA simply has no PFA metrics. The payload checks
@@ -495,4 +615,4 @@ def pfa_metrics(path: str, zrange: tuple[float, float] | None = None,
                     (name,) if floats else ()))
             except Exception:  # noqa: BLE001 - an older file without it
                 continue
-    return pfa_metrics_from_columns(cols, zrange, fid)
+    return pfa_metrics_from_columns(cols, zrange, fid, si_pitch)
