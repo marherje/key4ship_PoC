@@ -1,0 +1,92 @@
+# Successor of snd_genie_pfa_b10g (user, 2026-11-28). "x" = vertex x,y.
+# Same parameters, ranges, statistics and loop as b10g; three changes.
+#
+# 1. n_good_si -> n_goodxy_si_per_1e18pot. A "good" SiTarget event now also
+#    needs the reconstructed vertex within VTX_XY_CUT_MM = 2 mm of the true one
+#    in x, y (user's choice, 2026-11-24; metrics.py). Before, only z was
+#    checked (correct W plate). Over the 183 b10g trials the cut keeps 82 % of
+#    the good events at thin W and 51 % at thick W (retention vs W rho -0.78),
+#    so a poor transverse vertex is now penalised; base10 0.506 -> 0.362. The
+#    rank of the designs barely moves (rho 0.997 with n_good, 9/10 of the top
+#    ten shared): it is the honest count, not a new front.
+#    Not taken: Delta r_xy q68 as an objective of its own -- rho 0.94 with
+#    SiTarget W, 0.86 with the shower angle, 0.90 with p_T^miss, so one more
+#    axis measuring W. The 3D distance is worse: it is dominated by dz =
+#    0.376 x W (b10v). vtx_dr_plate_q68_si is monitored.
+#
+# 2. ptmiss_s68_si dropped (monitored). On b10g it is W plus noise: R2 0.87
+#    on (W, W^2), rho 0.94 with W, 0.87 with shw_dtheta_q68_si. The shower angle
+#    stays: it carries more than W (R2 0.74; the MGC depth enters, rho -0.33).
+#    One objective fewer also lightens the driver, the b10g bottleneck (one
+#    finished trial ingested every ~13-15 min at ~160 obs x 5 objectives).
+#
+# 3. One-layer MGC designs are evaluated. In b10g, 16 of the 17 failures were
+#    SiPad_NLayers = 1: SNDHadronicClusterer found "no Moliere radius for
+#    detector 1" (detectorMoliereMm scanned first -> last plane, a zero span
+#    with one plane). The same cause silently dropped that layer's absorber
+#    from its sampling weight (no layer pitch -> passive budget 0, weight 1).
+#    Fixed in SNDSamplingWeights.h (detectorStartZ: the layer volume's
+#    upstream face when there is no pitch); checked on b10g t00010 (SiT
+#    114x2.5, MGC 1x28.5): R_M,eff(SiPad) 9.8 mm, passive 62.8 MeV = 28.5 mm W.
+#    Multi-layer detectors are computed exactly as before.
+#
+# Objectives:
+#   cost_proxy               min
+#   n_goodxy_si_per_1e18pot  max  b10g's n_good_si (correct plate, <= 30 % of
+#                                 the shower energy in the MTC, well classified)
+#                                 AND vertex within 2 mm in x, y; per event.
+#   shw_dtheta_q68_si        min  shower direction (nu_e, nu_tau)
+#   mu_purity_si             max  of the SiTarget events with a muon candidate,
+#                                 the share that are nu_mu CC with the true muon.
+# Monitored: n_good_si, vtx_dr_plate_q68_si, vtx_frac_platexy_si, ptmiss_s68_si,
+# vtx_dz_plate_s68_si, vtx_frac1mm_si, n_useful_si, frac_leak_mtc_*,
+# eff_muon_id_si, fake_muon_*_si, eff_e_cluster_si, dtheta_e_q68_si.
+#
+# ShipPFA.root is kept in every trial (evaluator.keep_pfa_ntuple=true).
+# Search space and its reasons: as snd_genie_pfa_b10g.yaml (SiTarget 20-120 x
+# W 1.5-12 mm, MGC 1-20 x W 2-40 mm, W in 0.5 mm steps).
+#
+# Run (driver as a condor job): runs/snd_genie_pfa_b10x/run_driver_condor.sub
+#     mobo-run experiment=snd_genie_pfa_b10x evaluator=snd_genie_pfa_vtx \
+#       executor=htcondor_genie evaluator.nevents=12000 \
+#       evaluator.keep_pfa_ntuple=true \
+#       optimizer.acquisition=qlognparego optimizer.n_init=24
+#
+name: snd_genie_pfa_b10x
+
+parameters:
+  # 120 is the largest SiTarget conceived (user, 2026-11-14), not a budget limit.
+  SiTarget_NLayers:    { low: 20,  high: 120, kind: int }   # base10 120
+  SiTarget_WThickness: { low: 1.5, high: 12.0, step: 0.5 }  # mm, base10 3.5
+  SiPad_NLayers:       { low: 1,   high: 20,  kind: int }   # base10 10
+  SiPad_WThickness:    { low: 2.0, high: 40.0, step: 0.5 }  # mm, base10 20
+
+# Longitudinal budget (SiTarget + 10 mm + SiPad <= 2200 mm) checked by the
+# config.py dry-run gate; with these ranges ~6 % of the box fails it.
+fixed:
+  SiTarget_layer_slack: 4.9
+  SiTarget_XY_plane_gap_frac: 1
+  SiPad_layer_gap: 1.0
+  SiPad_frame_gap: 0.1
+  SiTarget_module_offset: 1
+  SiPad_env_slack: 0
+
+objectives:
+  # min: ref_from_baseline is the worst still worth having (2.0 = twice the
+  # baseline); max: 0.5 = half the baseline. mu_purity: 0.8 x base10 (~0.77),
+  # since half of a purity near 1 would be no reference at all.
+  - { name: cost_proxy,            direction: min, ref_from_baseline: 2.0 }
+  - { name: n_goodxy_si_per_1e18pot, direction: max, ref_from_baseline: 0.5 }
+  - { name: shw_dtheta_q68_si,     direction: min, ref_from_baseline: 2.0 }
+  - { name: mu_purity_si,          direction: max, ref_from_baseline: 0.8 }
+
+loop:
+  # 1 baseline + 24 Sobol + ~175 ParEGO; b10g took ~42 h for 200 trials
+  # with 5 objectives (the driver, not condor, was the bottleneck).
+  max_trials: 200
+  max_in_flight: 20
+  batch_ask: 1
+  poll_interval: 60
+  max_retries: 1
+  baseline_first: true       # trial 0 = parameters_template.yaml = base10
+  time_budget_hours: null
