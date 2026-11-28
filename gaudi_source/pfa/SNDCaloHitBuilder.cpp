@@ -160,20 +160,9 @@ public:
 
     // Where the passive budget of each detector's first plane starts: the
     // upstream face of its own envelope, so the absorber in front of layer 0
-    // is not lost. Taken as the first plane's z minus one layer pitch, which
-    // the geometry gives through the spacing of the first two layers.
-    std::map<int, double> startZ;
-    for (int det = 0; det <= 2; ++det) {
-      std::vector<double> zs;
-      for (const auto& p : planes)
-        if (p.det == det) zs.push_back(p.z);
-      if (zs.size() < 2) continue;
-      std::sort(zs.begin(), zs.end());
-      double pitch = zs[1] - zs[0];
-      for (std::size_t i = 1; i + 1 < zs.size(); ++i)
-        pitch = std::max(pitch, zs[i + 1] - zs[i]);
-      startZ[det] = zs.front() - pitch;
-    }
+    // is not lost (one layer pitch before the first plane; for a one-layer
+    // detector, the upstream face of that layer's volume).
+    const auto startZ = snd::detectorStartZ(planes);
 
     std::set<std::string> unknown;
     m_weights = snd::computePlaneWeights(detector, planes, startZ, &unknown);

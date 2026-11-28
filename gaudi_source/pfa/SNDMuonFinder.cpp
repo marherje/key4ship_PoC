@@ -141,17 +141,7 @@ public:
       detector.fromXML(m_compactFile.value());
     }
     const auto planes = snd::collectSensitivePlanes();
-    std::map<int, double> startZ;
-    std::map<int, std::vector<double>> zs;
-    for (const auto& p : planes) zs[p.det].push_back(p.z);
-    for (auto& [det, v] : zs) {
-      std::sort(v.begin(), v.end());
-      if (v.size() < 2) continue;
-      double pitch = v[1] - v[0];
-      for (std::size_t i = 1; i + 1 < v.size(); ++i)
-        pitch = std::max(pitch, v[i + 1] - v[i]);
-      startZ[det] = v.front() - pitch;
-    }
+    const auto startZ = snd::detectorStartZ(planes);
     const auto weights = snd::computePlaneWeights(detector, planes, startZ);
 
     // Two profiles from the same table. The iron of each MTC layer, in mm,

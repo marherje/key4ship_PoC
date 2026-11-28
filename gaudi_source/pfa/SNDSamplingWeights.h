@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
+#include <cctype>
 #include <map>
 #include <set>
 #include <string>
@@ -111,6 +113,12 @@ struct SensitivePlane {
   double z = 0.0;            // centre along the beam [mm]
   double thickness = 0.0;    // full thickness [mm]
   std::string material;      // active material name
+  // Extent along the beam [mm] of the enclosing "<detector>_layer_<n>"
+  // volume, i.e. this plane's whole layer (absorber included). NaN when the
+  // plane sits in no such volume. Needed when a detector has ONE layer: then
+  // no layer pitch can be read off the spacing of its planes.
+  double layerZ0 = std::numeric_limits<double>::quiet_NaN();
+  double layerZ1 = std::numeric_limits<double>::quiet_NaN();
 };
 
 // What the material scan found for one plane.
@@ -149,12 +157,31 @@ inline std::vector<SensitivePlane> collectSensitivePlanes() {
   TGeoManager* mgr = gGeoManager;
   if (!mgr) return planes;
 
-  std::function<void(TGeoNode*, const std::string&)> walk =
-      [&](TGeoNode* node, const std::string& path) {
+  using ZRange = std::pair<double, double>;
+  const ZRange noLayer{std::numeric_limits<double>::quiet_NaN(),
+                       std::numeric_limits<double>::quiet_NaN()};
+  // "<anything>_layer_<digits>" exactly: the layer envelope, not its slices.
+  auto isLayerVolume = [](const std::string& n) {
+    const auto pos = n.rfind("_layer_");
+    if (pos == std::string::npos || pos + 7 >= n.size()) return false;
+    for (std::size_t i = pos + 7; i < n.size(); ++i)
+      if (!std::isdigit(static_cast<unsigned char>(n[i]))) return false;
+    return true;
+  };
+
+  std::function<void(TGeoNode*, const std::string&, ZRange)> walk =
+      [&](TGeoNode* node, const std::string& path, ZRange layer) {
     TGeoVolume* vol = node->GetVolume();
     if (!vol) return;
     const std::string volName = vol->GetName();
     const std::string curPath = path + "/" + node->GetName();
+    if (isLayerVolume(volName) && mgr->cd(curPath.c_str())) {
+      if (auto* box = dynamic_cast<TGeoBBox*>(vol->GetShape())) {
+        const double zc = mgr->GetCurrentMatrix()->GetTranslation()[2] * 10.0;
+        const double hz = box->GetDZ() * 10.0;
+        layer = {zc - hz, zc + hz};
+      }
+    }
 
     // Where the sensitivity actually sits differs per detector: the MTC
     // flags the slice itself, while the SiTarget flags each
@@ -187,6 +214,8 @@ inline std::vector<SensitivePlane> collectSensitivePlanes() {
           p.z = tr[2] * 10.0;                 // TGeo cm -> mm
           p.thickness = box->GetDZ() * 20.0;  // half-size cm -> full mm
           if (vol->GetMaterial()) p.material = vol->GetMaterial()->GetName();
+          p.layerZ0 = layer.first;
+          p.layerZ1 = layer.second;
           // One entry per physical plane, not per tile.
           const long zKey = std::lround(p.z * 1000.0);
           if (seenPlane.emplace(det, view, zKey).second)
@@ -195,10 +224,10 @@ inline std::vector<SensitivePlane> collectSensitivePlanes() {
       }
     }
     for (int i = 0; i < node->GetNdaughters(); ++i)
-      walk(node->GetDaughter(i), curPath);
+      walk(node->GetDaughter(i), curPath, layer);
   };
 
-  if (mgr->GetTopNode()) walk(mgr->GetTopNode(), "");
+  if (mgr->GetTopNode()) walk(mgr->GetTopNode(), "", noLayer);
 
   // Sort along the beam and number the layers per detector. The ordinal has
   // to match SNDCellDecoder's, which counts physical layers, so planes of
@@ -373,8 +402,48 @@ inline std::pair<double, double> scanX0LambdaI(TGeoManager* mgr, double z0mm,
   return {x0, lam};
 }
 
+// Where each detector's material starts along the beam [mm]: the upstream
+// edge of the passive budget of its first plane, so the absorber in front of
+// layer 0 is counted. With >= 2 planes it is the first plane's z minus the
+// largest plane spacing (one layer pitch, read off the geometry). A detector
+// with ONE layer has no spacing; there the upstream face of its layer volume
+// is used. A detector with neither is left out (callers then start the scan
+// at the plane's own front face, as before).
+inline std::map<int, double> detectorStartZ(
+    const std::vector<SensitivePlane>& planes) {
+  std::map<int, std::vector<double>> zs;
+  std::map<int, double> layerFront;
+  for (const auto& p : planes) {
+    zs[p.det].push_back(p.z);
+    if (std::isfinite(p.layerZ0)) {
+      auto it = layerFront.find(p.det);
+      if (it == layerFront.end() || p.layerZ0 < it->second)
+        layerFront[p.det] = p.layerZ0;
+    }
+  }
+  std::map<int, double> out;
+  for (auto& [det, v] : zs) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end(),
+                        [](double a, double b) { return std::abs(a - b) < 1e-6; }),
+            v.end());
+    if (v.size() >= 2) {
+      double pitch = v[1] - v[0];
+      for (std::size_t i = 1; i + 1 < v.size(); ++i)
+        pitch = std::max(pitch, v[i + 1] - v[i]);
+      out[det] = v.front() - pitch;
+    } else if (auto it = layerFront.find(det); it != layerFront.end()) {
+      out[det] = it->second;
+    }
+  }
+  return out;
+}
+
 // Effective Moliere radius of each detector (0 = SiTarget, 1 = SiPad,
-// 2 = MTC) over the span of its sensitive planes.
+// 2 = MTC) over the span of its sensitive planes. A detector whose planes
+// all sit at one z (a one-layer SiPad/MGC) has no span; its radius is then
+// taken over that single layer, from the upstream face of its layer volume
+// to the plane: the absorber it actually samples.
 inline std::map<int, double> detectorMoliereMm(
     const std::vector<SensitivePlane>& planes) {
   std::map<int, std::pair<double, double>> span;
@@ -386,9 +455,16 @@ inline std::map<int, double> detectorMoliereMm(
       it->second.second = std::max(it->second.second, p.z);
     }
   }
+  const auto start = detectorStartZ(planes);
   std::map<int, double> out;
-  for (const auto& [det, zz] : span)
-    out[det] = scanMoliereMm(gGeoManager, zz.first, zz.second);
+  for (const auto& [det, zz] : span) {
+    double z0 = zz.first;
+    if (zz.second - zz.first < 1e-3) {
+      auto it = start.find(det);
+      if (it != start.end()) z0 = it->second;
+    }
+    out[det] = scanMoliereMm(gGeoManager, z0, zz.second);
+  }
   return out;
 }
 
